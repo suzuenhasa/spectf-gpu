@@ -1,0 +1,8 @@
+bin/
+data/
+out/
+*.o
+*.tif
+*.maskbin
+*.nc
+__pycache__/
