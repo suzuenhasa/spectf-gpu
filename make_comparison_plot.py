@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate 4-panel comparison: Official NASA SpecTf vs Exact spectf-gpu vs Blind Distilled FastCNN-TC."""
+"""Generate 4-panel comparison: Official NASA SpecTf vs Blind FastCNN-v2 vs Blind Hybrid Cascade vs Residual."""
 import struct
 import h5py
 import numpy as np
@@ -44,17 +44,17 @@ def main():
     nasa_f = nasa[:, :, 5] > 0.5
     valid = nasa_p > -9990
 
-    m_stf = load_maskbin("/home/suzunik/spectf-gpu/out/sierra_20240324_spectf_zcp.maskbin")
-    m_cnn = load_maskbin("/home/suzunik/spectf-gpu/out/sierra_20240324_fastcnn.maskbin")
+    m_v2  = load_maskbin("/home/suzunik/spectf-gpu/out/sierra_20240324_fastcnn_v2.maskbin")
+    m_hyb = load_maskbin("/home/suzunik/spectf-gpu/out/sierra_20240324_hybrid.maskbin")
 
-    ok = valid & (m_stf["bad"] == 0) & (m_cnn["bad"] == 0)
-    r_stf, acc_stf, f1_stf = stats(m_stf["b4"], m_stf["b5"], nasa_p, nasa_f, ok)
-    r_cnn, acc_cnn, f1_cnn = stats(m_cnn["b4"], m_cnn["b5"], nasa_p, nasa_f, ok)
+    ok = valid & (m_v2["bad"] == 0) & (m_hyb["bad"] == 0)
+    r_v2,  acc_v2,  f1_v2  = stats(m_v2["b4"],  m_v2["b5"],  nasa_p, nasa_f, ok)
+    r_hyb, acc_hyb, f1_hyb = stats(m_hyb["b4"], m_hyb["b5"], nasa_p, nasa_f, ok)
 
     img_nasa = np.where(ok, nasa_p, np.nan)
-    img_stf  = np.where(ok, m_stf["b4"], np.nan)
-    img_cnn  = np.where(ok, m_cnn["b4"], np.nan)
-    img_diff = np.where(ok, m_cnn["b4"] - nasa_p, np.nan)
+    img_v2   = np.where(ok, m_v2["b4"], np.nan)
+    img_hyb  = np.where(ok, m_hyb["b4"], np.nan)
+    img_diff = np.where(ok, m_hyb["b4"] - nasa_p, np.nan)
 
     plt.style.use("dark_background")
     fig = plt.figure(figsize=(22, 5.8), dpi=150)
@@ -76,14 +76,14 @@ def main():
     im0 = axes[0].imshow(img_nasa, cmap=cmap_p, vmin=0, vmax=1, aspect="auto")
     axes[0].set_title("A. Official NASA EMIT_L2A_MASK v3\nSpecTf Prob (3.55 hr CPU / 83.5 s PyTorch FP32)", fontsize=10, pad=8)
 
-    im1 = axes[1].imshow(img_stf, cmap=cmap_p, vmin=0, vmax=1, aspect="auto")
-    axes[1].set_title(f"B. Exact spectf-gpu (--mode spectf)\n7.05 s RTX 2070 | r={r_stf:.5f} | F1={f1_stf:.4f} | Acc={acc_stf:.2f}%", fontsize=10, pad=8)
+    im1 = axes[1].imshow(img_v2, cmap=cmap_p, vmin=0, vmax=1, aspect="auto")
+    axes[1].set_title(f"B. BLIND FastCNN-v2 (--mode fast-cnn)\n0.65 s RTX 2070 (2.01M px/s) | r={r_v2:.4f} | F1={f1_v2:.4f} | Acc={acc_v2:.2f}%", fontsize=10, pad=8)
 
-    im2 = axes[2].imshow(img_cnn, cmap=cmap_p, vmin=0, vmax=1, aspect="auto")
-    axes[2].set_title(f"C. BLIND Distilled 1D-CNN (--mode fast-cnn)\n0.63 s RTX 2070 (2.07M px/s) | r={r_cnn:.4f} | F1={f1_cnn:.4f} | Acc={acc_cnn:.2f}%", fontsize=10, pad=8)
+    im2 = axes[2].imshow(img_hyb, cmap=cmap_p, vmin=0, vmax=1, aspect="auto")
+    axes[2].set_title(f"C. BLIND Hybrid Cascade (--mode hybrid)\n~1.4 s RTX 2070 | r={r_hyb:.5f} | F1={f1_hyb:.4f} | Acc={acc_hyb:.2f}%", fontsize=10, pad=8)
 
     im3 = axes[3].imshow(img_diff, cmap=cmap_d, vmin=-0.5, vmax=0.5, aspect="auto")
-    axes[3].set_title("D. Blind Residual (FastCNN - NASA SpecTf)\nRed: over-predict cloud | Blue: under-predict cloud", fontsize=10, pad=8)
+    axes[3].set_title("D. Hybrid Residual (Hybrid - NASA SpecTf)\nRed: over-predict cloud | Blue: under-predict cloud", fontsize=10, pad=8)
 
     cb1 = fig.colorbar(im0, cax=cax1)
     cb1.set_label("Cloud Probability [0..1]", fontsize=9)
@@ -91,7 +91,7 @@ def main():
     cb2.set_label("Delta Prob [-0.5..+0.5]", fontsize=9)
 
     fig.suptitle(
-        "Sierra Nevada Winter Snowpack + 47% Clouds (EMIT 20240324T232130, 1,311,552 Valid Pixels — 100% Held Out from FastCNN Training!)",
+        "Sierra Nevada Winter Snowpack + 47% Clouds (EMIT 20240324T232130, 1,311,552 Valid Pixels — 100% Held Out from FastCNN-v2 Training!)",
         fontsize=12.5, fontweight="bold", y=0.96
     )
     out = "/home/suzunik/spectf-gpu/assets/spectf_vs_fastcnn_sierra.png"

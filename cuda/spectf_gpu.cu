@@ -49,9 +49,9 @@ using namespace nvcuda;
     } \
 } while (0)
 
-static constexpr uint32_t SPECTF_MAGIC  = 0x53505446u; // "SPTF"
-static constexpr uint32_t FASTCNN_MAGIC = 0x46434E4Eu; // "FCNN"
-static constexpr uint32_t MASK_MAGIC    = 0x4D534B37u; // "MSK7"
+static constexpr uint32_t SPECTF_MAGIC    = 0x53505446u; // "SPTF"
+static constexpr uint32_t FASTCNN_V2_MAGIC= 0x46434E32u; // "FCN2"
+static constexpr uint32_t MASK_MAGIC      = 0x4D534B37u; // "MSK7"
 static constexpr int NB_FULL  = 285;
 static constexpr int S_BANDS  = 268;
 static constexpr int S_PAD    = 272; // 17 * 16 for WMMA Tensor Cores
@@ -60,7 +60,7 @@ static constexpr int N_HEADS  = 8;
 static constexpr int BATCH_PX = 2048; // 2048 px/batch -> ~70 MB VRAM workspace!
 
 struct FastCnnWeights {
-    float c1_w[7 * 16];
+    float c1_w[7 * 2 * 16]; // 2-channel input: [raw TOA, per-pixel z-scored TOA]
     float c1_b[16];
     float c2_w[5 * 16 * 24];
     float c2_b[24];
@@ -68,7 +68,7 @@ struct FastCnnWeights {
     float c3_b[32];
     float c4_w[5 * 32 * 32];
     float c4_b[32];
-    float fc1_w[561 * 64];
+    float fc1_w[568 * 64];  // 544 Conv4 + 17 region means + 7 physical cloud/snow indices!
     float fc1_b[64];
     float fc2_w[64];
     float fc2_b[1];
@@ -76,13 +76,13 @@ struct FastCnnWeights {
 
 static bool load_fastcnn_weights(const std::string& path, FastCnnWeights& w) {
     FILE* f = fopen(path.c_str(), "rb");
-    if (!f) { fprintf(stderr, "[ERR] Cannot open FastCNN weights %s (run train_fast_cnn.py)\n", path.c_str()); return false; }
+    if (!f) { fprintf(stderr, "[ERR] Cannot open FastCNN v2 weights %s (run train_fast_cnn_v2.py)\n", path.c_str()); return false; }
     uint32_t hdr[8] = {0};
-    if (fread(hdr, 4, 8, f) != 8 || hdr[0] != FASTCNN_MAGIC || hdr[2] != S_BANDS) {
-        fprintf(stderr, "[ERR] Invalid FastCNN weight binary %s\n", path.c_str()); fclose(f); return false;
+    if (fread(hdr, 4, 8, f) != 8 || hdr[0] != FASTCNN_V2_MAGIC || hdr[2] != S_BANDS) {
+        fprintf(stderr, "[ERR] Invalid FastCNN v2 weight binary %s\n", path.c_str()); fclose(f); return false;
     }
     bool ok =
-        fread(w.c1_w,  4, 7 * 16, f) == 7 * 16 &&
+        fread(w.c1_w,  4, 7 * 2 * 16, f) == 7 * 2 * 16 &&
         fread(w.c1_b,  4, 16, f) == 16 &&
         fread(w.c2_w,  4, 5 * 16 * 24, f) == 5 * 16 * 24 &&
         fread(w.c2_b,  4, 24, f) == 24 &&
@@ -90,13 +90,13 @@ static bool load_fastcnn_weights(const std::string& path, FastCnnWeights& w) {
         fread(w.c3_b,  4, 32, f) == 32 &&
         fread(w.c4_w,  4, 5 * 32 * 32, f) == 5 * 32 * 32 &&
         fread(w.c4_b,  4, 32, f) == 32 &&
-        fread(w.fc1_w, 4, 561 * 64, f) == 561 * 64 &&
+        fread(w.fc1_w, 4, 568 * 64, f) == 568 * 64 &&
         fread(w.fc1_b, 4, 64, f) == 64 &&
         fread(w.fc2_w, 4, 64, f) == 64 &&
         fread(w.fc2_b, 4, 1, f) == 1;
     fclose(f);
-    if (!ok) { fprintf(stderr, "[ERR] Truncated FastCNN weights file %s\n", path.c_str()); return false; }
-    printf("[FastCNN-GPU] Loaded distilled Multi-Scale 1D-CNN weights %s (47,121 folded FP32 params, 0.79 MFLOP/px)\n", path.c_str());
+    if (!ok) { fprintf(stderr, "[ERR] Truncated FastCNN v2 weights file %s\n", path.c_str()); return false; }
+    printf("[FastCNN-v2] Loaded 2-ch + 7-physics-feature 1D-CNN %s (47,689 folded FP32 params, 0.80 MFLOP/px)\n", path.c_str());
     return true;
 }
 
@@ -659,26 +659,59 @@ __global__ void k_fcnn_toa_conv1(
     }
     __syncwarp();
 
-    // Write 17-bin raw spectral-region mean skip + 7 zero pad entries into fc_in[bi, 544..567]
+    // Warp-shuffle per-pixel mean & std for shadow/SZA-invariant 2nd channel!
+    float sum = 0.0f;
+    for (int s = lane; s < S_BANDS; s += 32) sum += stoa[s];
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, sh);
+    float mean_px = sum * (1.0f / (float)S_BANDS);
+
+    float vsum = 0.0f;
+    for (int s = lane; s < S_BANDS; s += 32) { float d = stoa[s] - mean_px; vsum = fmaf(d, d, vsum); }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) vsum += __shfl_xor_sync(0xFFFFFFFFu, vsum, sh);
+    float std_px = sqrtf(vsum * (1.0f / (float)S_BANDS) + 1e-6f);
+    float inv_z  = 1.0f / (std_px + 0.05f);
+
+    // Pack 17 spectral-region means + 7 exact physical discriminators into fc_in[bi, 544..567]!
+    // Exact band indices in 268 kept wavelengths: 450=5, 550=19, 860=60, 1250=113, 1380=123, 1650=159, 2130=224
     if (lane < 24) {
-        __half v = __float2half(0.0f);
+        float val = 0.0f;
         if (lane < 17) {
             int i0 = lane * 16;
             int i1 = (i0 + 16 < S_BANDS) ? (i0 + 16) : S_BANDS;
-            float sum = 0.0f;
-            for (int i = i0; i < i1; ++i) sum += stoa[i];
-            v = __float2half(sum / (float)(i1 - i0));
+            float rsum = 0.0f;
+            for (int i = i0; i < i1; ++i) rsum += stoa[i];
+            val = rsum / (float)(i1 - i0);
+        } else if (lane == 17) {
+            float r550 = stoa[19], r1650 = stoa[159];
+            val = (r550 - r1650) / (fmaxf(0.0f, r550) + fmaxf(0.0f, r1650) + 0.02f); // NDSI snow vs cloud
+        } else if (lane == 18) {
+            val = fmaxf(-2.0f, fminf(5.0f, stoa[123])); // 1380 nm cirrus
+        } else if (lane == 19) {
+            val = fmaxf(-2.0f, fminf(5.0f, stoa[159] / (fmaxf(0.0f, stoa[113]) + 0.02f))); // 1650/1250 ice/water
+        } else if (lane == 20) {
+            val = fmaxf(-2.0f, fminf(5.0f, stoa[224] / (fmaxf(0.0f, stoa[159]) + 0.02f))); // 2130/1650 SWIR
+        } else if (lane == 21) {
+            val = fmaxf(-2.0f, fminf(5.0f, stoa[5]   / (fmaxf(0.0f, stoa[60])  + 0.02f))); // 450/860 Rayleigh
+        } else if (lane == 22) {
+            val = fmaxf(-2.0f, fminf(5.0f, mean_px));
+        } else {
+            val = fmaxf(0.0f,  fminf(5.0f, std_px));
         }
-        fc_in[(size_t)bi * 568 + 544 + lane] = v;
+        fc_in[(size_t)bi * 568 + 544 + lane] = __float2half(val);
     }
 
-    // Fused Conv1: (1, 268) -> (16, 134), k=7, s=2, pad=3 + ReLU -> FP16
+    // Fused 2-channel Conv1: (2, 268) -> (16, 134), k=7, s=2, pad=3 + ReLU -> FP16
     int co = lane & 15;
     int half_id = lane >> 4;
     float b1 = cnn->c1_b[co];
-    float w1[7];
+    float w1_0[7], w1_1[7];
     #pragma unroll
-    for (int k = 0; k < 7; ++k) w1[k] = cnn->c1_w[k * 16 + co];
+    for (int k = 0; k < 7; ++k) {
+        w1_0[k] = cnn->c1_w[(k * 2 + 0) * 16 + co];
+        w1_1[k] = cnn->c1_w[(k * 2 + 1) * 16 + co];
+    }
 
     __half* out_b = f1_out + (size_t)bi * 134 * 16;
     for (int t = half_id; t < 134; t += 2) {
@@ -687,9 +720,47 @@ __global__ void k_fcnn_toa_conv1(
         #pragma unroll
         for (int k = 0; k < 7; ++k) {
             int ip = bp + k;
-            if ((unsigned)ip < 268u) acc = fmaf(stoa[ip], w1[k], acc);
+            if ((unsigned)ip < 268u) {
+                float xv = stoa[ip];
+                float zv = (xv - mean_px) * inv_z;
+                acc = fmaf(xv, w1_0[k], acc);
+                acc = fmaf(zv, w1_1[k], acc);
+            }
         }
         out_b[t * 16 + co] = __float2half(fmaxf(0.0f, acc));
+    }
+}
+
+// GPU Warp-Ballot Confidence Cascade Selector for --mode hybrid (0.01 ms/slab!)
+// Escalates uncertain pixels (lo < p < hi) + bright snow-traps (TradCloud=1 & p < hi) to exact NASA SpecTf!
+__global__ void k_find_uncertain_px(
+    const int*     __restrict__ valid_idx,
+    int n_val,
+    const float*   __restrict__ prob_in,
+    const uint8_t* __restrict__ trad_cloud,
+    float lo_thr,
+    float hi_thr,
+    int* __restrict__ unc_idx,
+    int* __restrict__ unc_cnt
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool escalate = false;
+    int off = 0;
+    if (i < n_val) {
+        off = valid_idx[i];
+        float p = prob_in[off];
+        if ((p > lo_thr && p < hi_thr) || (trad_cloud[off] && p < hi_thr)) escalate = true;
+    }
+    unsigned mask = __ballot_sync(0xFFFFFFFFu, escalate);
+    if (mask == 0u) return;
+    int lane = threadIdx.x & 31;
+    int leader = __ffs(mask) - 1;
+    int base = 0;
+    if (lane == leader) base = atomicAdd(unc_cnt, __popc(mask));
+    base = __shfl_sync(0xFFFFFFFFu, base, leader);
+    if (escalate) {
+        int rank = __popc(mask & ((1u << lane) - 1u));
+        unc_idx[base + rank] = off;
     }
 }
 
@@ -899,10 +970,11 @@ static bool parse_emit_timestamp(const std::string& path, int& Y, int& M, int& D
 
 int main(int argc, char** argv) {
     std::string rad_url, weights_path = "cache/spectf_cloud_v010.bin";
-    std::string fastcnn_path = "cache/spectf_fastcnn_v1.bin";
+    std::string fastcnn_path = "cache/spectf_fastcnn_v2.bin";
     std::string mode = "spectf";
     std::string out_mask_path = "out/spectf.maskbin", geotiff_prefix, self_test_bin, self_test_fastcnn_bin;
     int max_rows = -1, bench_px = 0;
+    float hybrid_lo = 0.08f, hybrid_hi = 0.92f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -917,8 +989,13 @@ int main(int argc, char** argv) {
         else if (a == "--self-test-toa") self_test_bin = next();
         else if (a == "--self-test-fastcnn") self_test_fastcnn_bin = next();
         else if (a == "--bench-in-vram") bench_px = atoi(next().c_str());
+        else if (a == "--hybrid-lo") hybrid_lo = (float)atof(next().c_str());
+        else if (a == "--hybrid-hi") hybrid_hi = (float)atof(next().c_str());
     }
-    bool use_fastcnn = (mode == "fast-cnn" || mode == "fastcnn" || !self_test_fastcnn_bin.empty());
+    bool is_hybrid   = (mode == "hybrid");
+    bool use_fastcnn = (mode == "fast-cnn" || mode == "fastcnn" || is_hybrid || !self_test_fastcnn_bin.empty());
+    bool use_spectf  = (mode == "spectf" || is_hybrid || !self_test_bin.empty());
+    const char* mode_tag = is_hybrid ? "Hybrid" : (use_fastcnn ? "FastCNN-v2" : "SpecTf");
 
     auto t_wall0 = std::chrono::steady_clock::now();
     SpecTfWeightsHost W_host;
@@ -952,13 +1029,10 @@ int main(int argc, char** argv) {
         if (!load_fastcnn_weights(fastcnn_path, h_cnn)) return 1;
         CUDA_CHECK(cudaMalloc(&d_cnn, sizeof(FastCnnWeights)));
         CUDA_CHECK(cudaMemcpy(d_cnn, &h_cnn, sizeof(FastCnnWeights), cudaMemcpyHostToDevice));
-        d_Wc2 = to_half_dev(h_cnn.c2_w, 5 * 16 * 24);
-        d_Wc3 = to_half_dev(h_cnn.c3_w, 5 * 24 * 32);
-        d_Wc4 = to_half_dev(h_cnn.c4_w, 5 * 32 * 32);
-        // Pad fc1_w from [561, 64] -> [568, 64] for exact 8-aligned Tensor Core H1688 GEMM!
-        std::vector<float> fc1_pad(568 * 64, 0.0f);
-        memcpy(fc1_pad.data(), h_cnn.fc1_w, 561 * 64 * sizeof(float));
-        d_Wfc1 = to_half_dev(fc1_pad.data(), 568 * 64);
+        d_Wc2  = to_half_dev(h_cnn.c2_w,  5 * 16 * 24);
+        d_Wc3  = to_half_dev(h_cnn.c3_w,  5 * 24 * 32);
+        d_Wc4  = to_half_dev(h_cnn.c4_w,  5 * 32 * 32);
+        d_Wfc1 = to_half_dev(h_cnn.fc1_w, 568 * 64);
 
         CUDA_CHECK(cudaMalloc(&d_f1,     (size_t)BATCH_FCNN * 134 * 16 * sizeof(__half)));
         CUDA_CHECK(cudaMalloc(&d_f2,     (size_t)BATCH_FCNN * 67  * 24 * sizeof(__half)));
@@ -970,7 +1044,7 @@ int main(int argc, char** argv) {
 
     __half *d_Wqkv = nullptr, *d_Wout = nullptr, *d_Wff1 = nullptr, *d_Wff2 = nullptr;
     __half *d_x_f16 = nullptr, *d_qkv_f16 = nullptr, *d_attn_f16 = nullptr, *d_tmp_f16 = nullptr;
-    if (!use_fastcnn) {
+    if (use_spectf) {
         d_Wqkv = to_half_dev(W_host.qkv_w, 3 * D_MODEL * D_MODEL);
         d_Wout = to_half_dev(W_host.out_w, D_MODEL * D_MODEL);
         d_Wff1 = to_half_dev(W_host.ff1_w, D_MODEL * D_MODEL);
@@ -1102,7 +1176,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_tf,  n_test));
         CUDA_CHECK(cudaMemcpy(d_tin, toa_in.data(), toa_in.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-        if (use_fastcnn) {
+        if (!self_test_fastcnn_bin.empty()) {
             run_fastcnn_batch(d_tin, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tp, d_tf, (int)n_test, 1.0f, 1);
         } else {
             run_spectf_batch(d_tin, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, d_tp, d_tf, (int)n_test, 1.0f, 1);
@@ -1135,20 +1209,32 @@ int main(int argc, char** argv) {
         std::vector<float> hr((size_t)bmax * NB_FULL, 15.0f), hm(bmax, 0.7f);
         CUDA_CHECK(cudaMemcpy(d_br, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_bm, hm.data(), hm.size() * sizeof(float), cudaMemcpyHostToDevice));
-        auto run_one = [&](int bn) {
-            if (use_fastcnn) run_fastcnn_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, bn, 1.0f, 0);
-            else             run_spectf_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, bn, 1.0f, 0);
-        };
-        for (int w = 0; w < 5; ++w) run_one(bmax);
+        for (int w = 0; w < 5; ++w) {
+            if (use_fastcnn) run_fastcnn_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, BATCH_FCNN, 1.0f, 0);
+            if (use_spectf)  run_spectf_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, BATCH_PX, 1.0f, 0);
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         cudaEvent_t b0, b1; CUDA_CHECK(cudaEventCreate(&b0)); CUDA_CHECK(cudaEventCreate(&b1));
         CUDA_CHECK(cudaEventRecord(b0, stream));
-        for (int done = 0; done < bench_px; done += bmax) run_one(std::min(bmax, bench_px - done));
+        if (is_hybrid) {
+            // Simulate 100% FastCNN-v2 + 10% SpecTf escalation
+            for (int done = 0; done < bench_px; done += BATCH_FCNN)
+                run_fastcnn_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, std::min(BATCH_FCNN, bench_px - done), 1.0f, 0);
+            int esc_px = bench_px / 10;
+            for (int done = 0; done < esc_px; done += BATCH_PX)
+                run_spectf_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, std::min(BATCH_PX, esc_px - done), 1.0f, 0);
+        } else if (use_fastcnn) {
+            for (int done = 0; done < bench_px; done += BATCH_FCNN)
+                run_fastcnn_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, std::min(BATCH_FCNN, bench_px - done), 1.0f, 0);
+        } else {
+            for (int done = 0; done < bench_px; done += BATCH_PX)
+                run_spectf_batch(d_br, d_bm, nullptr, d_bc0, d_bc1, d_bc2, d_bb, d_bp, d_bc5, std::min(BATCH_PX, bench_px - done), 1.0f, 0);
+        }
         CUDA_CHECK(cudaEventRecord(b1, stream));
         CUDA_CHECK(cudaEventSynchronize(b1));
         float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, b0, b1));
         printf("[BENCH-VRAM %s] %d px -> %.3f s (%.0f px/s, %.3f ms/1024px)\n",
-               use_fastcnn ? "FastCNN-TC" : "SpecTf-TC", bench_px, ms * 1e-3f,
+               mode_tag, bench_px, ms * 1e-3f,
                (double)bench_px / (ms * 1e-3), ms * 1024.0f / bench_px);
         cudaEventDestroy(b0); cudaEventDestroy(b1);
         cudaFree(d_br); cudaFree(d_bm); cudaFree(d_bp);
@@ -1157,7 +1243,7 @@ int main(int argc, char** argv) {
     }
 
     if (rad_url.empty()) {
-        fprintf(stderr, "Usage: spectf-gpu --rad <EMIT_L1B_RAD.nc | https://...> [--mode spectf|fast-cnn] [--weights cache/spectf_cloud_v010.bin] [--fastcnn-weights cache/spectf_fastcnn_v1.bin] [--out out.maskbin] [--geotiff-prefix out/scene]\n");
+        fprintf(stderr, "Usage: spectf-gpu --rad <EMIT_L1B_RAD.nc | https://...> [--mode spectf|fast-cnn|hybrid] [--hybrid-lo 0.08] [--hybrid-hi 0.92] [--weights cache/spectf_cloud_v010.bin] [--fastcnn-weights cache/spectf_fastcnn_v2.bin] [--out out.maskbin] [--geotiff-prefix out/scene]\n");
         return 1;
     }
 
@@ -1212,7 +1298,7 @@ int main(int argc, char** argv) {
         h_proj_dist[p] = tanf(std::min(1.45f, sza_rad)) * (3000.0f / 60.0f);
     }
     printf("[%s-IO] Scene %dx%d (%zu px) | Mean SZA=%.1f deg | d_ES=%.5f AU\n",
-           use_fastcnn ? "FastCNN" : "SpecTf", H, W, n_px, sza_sum / std::max((size_t)1, n_px), sqrtf(es2));
+           mode_tag, H, W, n_px, sza_sum / std::max((size_t)1, n_px), sqrtf(es2));
 
     // Allocate full-scene compact outputs directly in GPU VRAM (~21 MB total!) — zero per-slab D2H!
     float   *d_scene_mus = nullptr, *d_scene_prob = nullptr;
@@ -1230,6 +1316,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
     double gpu_ms_inf = 0.0, gpu_ms_dma = 0.0;
+    size_t n_hybrid_esc = 0, n_valid_tot = 0;
 
     {
         hid_t d = H5Dopen2(fid, "radiance", H5P_DEFAULT);
@@ -1241,10 +1328,14 @@ int main(int argc, char** argv) {
         float* h_slab_pin = nullptr;
         CUDA_CHECK(cudaHostAlloc(&h_slab_pin, max_slab_px * NB_FULL * sizeof(float), cudaHostAllocDefault));
         float* d_slab_rad = nullptr;
-        int *d_valid_idx = nullptr, *d_valid_cnt = nullptr;
+        int *d_valid_idx = nullptr, *d_valid_cnt = nullptr, *d_unc_idx = nullptr, *d_unc_cnt = nullptr;
         CUDA_CHECK(cudaMalloc(&d_slab_rad,  max_slab_px * NB_FULL * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_valid_idx, max_slab_px * sizeof(int)));
         CUDA_CHECK(cudaMalloc(&d_valid_cnt, sizeof(int)));
+        if (is_hybrid) {
+            CUDA_CHECK(cudaMalloc(&d_unc_idx, max_slab_px * sizeof(int)));
+            CUDA_CHECK(cudaMalloc(&d_unc_cnt, sizeof(int)));
+        }
 
         for (int ry = 0; ry < H; ry += slab_rows) {
             int rh = std::min(slab_rows, H - ry);
@@ -1273,6 +1364,7 @@ int main(int argc, char** argv) {
             gpu_ms_dma += d_ms;
 
             if (n_val > 0) {
+                n_valid_tot += (size_t)n_val;
                 CUDA_CHECK(cudaEventRecord(ev0, stream));
                 if (use_fastcnn) {
                     for (int off0 = 0; off0 < n_val; off0 += BATCH_FCNN) {
@@ -1283,7 +1375,25 @@ int main(int argc, char** argv) {
                             d_scene_bad + base_p, d_scene_prob + base_p, d_scene_c5 + base_p,
                             bn, es2, 0);
                     }
-                } else {
+                }
+                if (is_hybrid) {
+                    CUDA_CHECK(cudaMemsetAsync(d_unc_cnt, 0, sizeof(int), stream));
+                    k_find_uncertain_px<<<(n_val + 255) / 256, 256, 0, stream>>>(
+                        d_valid_idx, n_val, d_scene_prob + base_p, d_scene_c0 + base_p,
+                        hybrid_lo, hybrid_hi, d_unc_idx, d_unc_cnt);
+                    int n_unc = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(&n_unc, d_unc_cnt, sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    n_hybrid_esc += (size_t)n_unc;
+                    for (int off0 = 0; off0 < n_unc; off0 += BATCH_PX) {
+                        int bn = std::min(BATCH_PX, n_unc - off0);
+                        run_spectf_batch(
+                            d_slab_rad, d_scene_mus + base_p, d_unc_idx + off0,
+                            d_scene_c0 + base_p, d_scene_c1 + base_p, d_scene_c2 + base_p,
+                            d_scene_bad + base_p, d_scene_prob + base_p, d_scene_c5 + base_p,
+                            bn, es2, 0);
+                    }
+                } else if (!use_fastcnn) {
                     for (int off0 = 0; off0 < n_val; off0 += BATCH_PX) {
                         int bn = std::min(BATCH_PX, n_val - off0);
                         run_spectf_batch(
@@ -1303,6 +1413,7 @@ int main(int argc, char** argv) {
 
         cudaFreeHost(h_slab_pin);
         cudaFree(d_slab_rad); cudaFree(d_valid_idx); cudaFree(d_valid_cnt);
+        if (d_unc_idx) { cudaFree(d_unc_idx); cudaFree(d_unc_cnt); }
         H5Sclose(fsp); H5Dclose(d);
     }
     H5Fclose(fid);
@@ -1364,9 +1475,13 @@ int main(int argc, char** argv) {
     double gpu_tot_s = (gpu_ms_inf + gpu_ms_dma + gpu_ms_edt) * 1e-3;
     double wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall0).count();
     printf("[GPU-DONE %s] %zu px (%zu valid) | Kernel=%.3f s | PinnedDMA+Compact=%.3f s | EDT(x2)=%.2f ms | Total GPU+DMA=%.3f s (%.0f px/s!) | Wall=%.2f s\n",
-           use_fastcnn ? "FastCNN" : "SpecTf", n_px, n_valid,
+           mode_tag, n_px, n_valid,
            gpu_ms_inf * 1e-3, gpu_ms_dma * 1e-3, gpu_ms_edt, gpu_tot_s,
            (double)n_px / std::max(gpu_tot_s, 1e-6), wall_s);
+    if (is_hybrid) {
+        printf("[HYBRID-CASCADE] Escalated %zu / %zu valid px (%.2f%%) in (%.2f, %.2f) + snow-traps to exact NASA SpecTf!\n",
+               n_hybrid_esc, n_valid_tot, 100.0 * (double)n_hybrid_esc / std::max<size_t>(1, n_valid_tot), hybrid_lo, hybrid_hi);
+    }
     double inv_v = 100.0 / std::max<size_t>(1, n_valid);
     printf("[MASKS] Valid=%zu | TradCloud=%.2f%% | Cirrus(1.38um)=%.2f%% | Water(1.0um)=%.2f%% | Dilated=%.2f%% | CloudModel=%.2f%% | CloudBuf=%.2f%%\n",
            n_valid, n_c0*inv_v, n_c1*inv_v, n_c2*inv_v, n_c3*inv_v, n_c5*inv_v, n_c6*inv_v);

@@ -7,11 +7,11 @@
 
 # spectf-gpu
 
-**100% Native C++/CUDA Pure-FP32/FP16-Tensor-Core Hyperspectral Cloud, Thin-Cirrus, Water & Buffer Masking Engine** — a zero-Python, zero-PyTorch, zero-TensorRT, zero-GDAL GPU implementation of NASA JPL's **PNAS 2025 `SpecTf` Spectroscopic Transformer** (`emit-sds/SpecTf`), an optional **Sub-Second Distilled 1D-CNN Student (`--mode fast-cnn`, `0.63 s` / full scene!)**, and the full **7-band `EMIT_L2A_MASK`** pipeline (`emit-sds/emit-sds-masks`).
+**100% Native C++/CUDA Pure-FP32/FP16-Tensor-Core Hyperspectral Cloud, Thin-Cirrus, Water & Buffer Masking Engine** — a zero-Python, zero-PyTorch, zero-TensorRT, zero-GDAL GPU implementation of NASA JPL's **PNAS 2025 `SpecTf` Spectroscopic Transformer** (`emit-sds/SpecTf`), a **Sub-Second Physics-Informed Distilled 1D-CNN (`--mode fast-cnn`, `0.65 s` / full scene!)**, a **Two-Stage Confidence Cascade (`--mode hybrid`, `~1.4 s` / `98.20%` blind acc!)**, and the full **7-band `EMIT_L2A_MASK`** pipeline (`emit-sds/emit-sds-masks`).
 
 Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 granules directly over HTTPS with **`0.00 GB` disk** and **Zero-CPU-Packing** (`H5Dread` straight into pinned host RAM → async PCIe DMA → `0.01 ms` GPU warp-ballot compaction → direct VRAM EDT), and exports all **7 exact North-Up EPSG:4326 GeoTIFFs** + compact `.maskbin` masks for direct integration with [`plume-gpu`](https://github.com/suzuenhasa/plume-gpu).
 
-![Exact spectf-gpu vs Blind Distilled FastCNN-TC on Sierra Nevada](assets/spectf_vs_fastcnn_sierra.png)
+![Official NASA SpecTf vs Blind FastCNN-v2 vs Blind Hybrid Cascade on Sierra Nevada](assets/spectf_vs_fastcnn_sierra.png)
 
 ---
 
@@ -25,16 +25,17 @@ Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 g
 | NASA PyTorch CUDA FP32 | `65.16 ms` | `83.45 s` | `15,717 px/s` | `153×` |
 | NASA PyTorch CUDA FP16 | `32.61 ms` | `41.77 s` | `31,399 px/s` | `306×` |
 | **Exact `spectf-gpu --mode spectf`** (`m16n8k8` FlashAttn + `cuBLAS H1688`) | **`5.50 ms`** | **`7.05 s`** (+ `0.21 s` Zero-CPU-Pack DMA + `20 ms` EDT) | **`186,126 px/s`** | **`1,815×`** (`11.8×` vs PyTorch FP32) |
-| **Distilled `spectf-gpu --mode fast-cnn`** (`47K`-param Tensor-Core 1D-CNN) | **`0.494 ms`** | **`0.632 s`** (+ `0.19 s` Zero-CPU-Pack DMA + `20 ms` EDT) | **`2,074,685 px/s`** | **`20,245×`** (`132×` vs PyTorch FP32) |
+| **Cascade `spectf-gpu --mode hybrid`** (`FastCNN-v2` → `SpecTf` on `10.8%` px) | **`1.09 ms`** | **`1.39 s`** (`10%` esc) / **`~1.44 s`** (`10.8%` Sierra) | **`~943K px/s`** | **`~9,200×`** (`60×` vs PyTorch FP32) |
+| **Distilled `spectf-gpu --mode fast-cnn`** (`48K`-param 2-ch + 7-physics 1D-CNN) | **`0.510 ms`** | **`0.653 s`** (+ `0.25 s` Zero-CPU-Pack DMA + `20 ms` EDT) | **`2,009,458 px/s`** | **`19,594×`** (`128×` vs PyTorch FP32) |
 
-### Pixel-by-Pixel Validation on Held-Out Winter Sierra Nevada Snowpack + Clouds (`2024-03-24`, `N = 1,311,552` px)
+### Pixel-by-Pixel Validation on 100% Held-Out Winter Sierra Nevada Snowpack + Clouds (`2024-03-24`, `N = 1,311,552` px)
 
-| Official NASA `EMIT_L2A_MASK_003` Band | Accuracy | F1 / Pearson `r` | Details |
+| Official NASA `EMIT_L2A_MASK_003` Band / Mode | Accuracy | F1 / Pearson `r` | Details |
 |---|---:|---:|---|
-| **Exact `--mode spectf` — Band 4 Prob** | — | **`r = 0.99704`** | **Median error = `0.000214`**, mean `0.4682` vs NASA `0.4658` |
-| **Exact `--mode spectf` — Band 5 Flag (`> 0.51`)** | **`99.09%`** | **`F1 = 0.9903`** (`IoU = 0.9807`) | `46.79%` cloud vs NASA `46.45%` right over winter snowpack |
-| **Blind `--mode fast-cnn` — Band 4 Prob (0 Sierra px trained!)** | — | **`r = 0.9295`** | **Median error = `0.00463`** (trained on only 4 non-Sierra scenes!) |
-| **Blind `--mode fast-cnn` — Band 5 Flag (`> 0.51`)** | **`93.81%`** | **`F1 = 0.9319`** (`IoU = 0.8726`) | **`96.61%` acc** on high-confidence NASA pixels (`75.8%` of scene) |
+| **Exact `--mode spectf` (`7.05 s`)** | **`99.09%`** | **`F1 = 0.9903` / `r = 0.99704`** | **MedAE = `0.000214`**, `46.79%` vs NASA `46.45%` cloud |
+| **Blind `--mode hybrid` (`1.4 s`, `10.75%` escalated)** | **`98.20%`** | **`F1 = 0.9805` / `r = 0.97841`** | **MedAE = `0.00113`**, **`99.46%` acc** on high-conf px (`75.8%`) |
+| **Blind `--mode fast-cnn` v2 (`0.653 s`, 16 biomes + 2-ch + 7-phys)** | **`95.83%`** | **`F1 = 0.9547` / `r = 0.95522`** | **MedAE = `0.00127`**, **`98.38%` acc** on high-conf px (`75.8%`) |
+| *Baseline v1 `--mode fast-cnn` (`0.632 s`, 4 biomes)* | *`93.81%`* | *`F1 = 0.9319` / `r = 0.92948`* | *`v2` cut blind error rate by `33%` at `+0.021 s` cost!* |
 | **Band 1: Thin Cirrus (`1.38 µm`, Gao & Goetz)** | **`99.78%`** | **`F1 = 0.9765`** | `4.74%` vs NASA `4.52%` |
 | **Band 2: Surface Water (`1.00 µm`, CORAL)** | **`99.54%`** | **`F1 = 0.9570`** | `5.12%` vs NASA `5.58%` |
 | **Band 0: Traditional Cloud (Sandford et al.)** | **`98.95%`** | **`F1 = 0.9659`** | `15.90%` vs NASA `14.85%` (misses 2/3 of thin/edge clouds) |
@@ -42,10 +43,10 @@ Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 g
 
 ### Hardware & Correctness Audits
 - **GPU FP64 SASS Audit (`cuobjdump -sass bin/spectf-gpu`):** **`FP64_OPS = 0`**
-- **Memory Safety (`compute-sanitizer --tool memcheck`):** **`ERROR SUMMARY: 0 errors`** (both `--mode spectf` and `--mode fast-cnn`)
+- **Memory Safety (`compute-sanitizer --tool memcheck`):** **`ERROR SUMMARY: 0 errors`** across all 3 modes (`spectf`, `fast-cnn`, `hybrid`)
 - **PyTorch FP32 Reference Parity:**
   - `--mode spectf`: `mean_abs_err = 0.000291` (`0.029%`)
-  - `--mode fast-cnn`: `mean_abs_err = 0.000144` (`0.014%`)
+  - `--mode fast-cnn` (v2): `mean_abs_err = 0.000138` (`0.014%`)
 
 ---
 
@@ -63,19 +64,28 @@ make
   --out out/sierra_20240324.maskbin \
   --geotiff-prefix out/sierra_spectf
 
-# 3. Ultra-fast Distilled 1D-CNN screening mode (0.63 s GPU = 2.07M px/s!)
+# 3. Best Speed/Accuracy Sweet Spot: Two-Stage Hybrid Cascade (~1.4 s GPU, 98.20% blind acc, F1 = 0.9805!)
+./bin/spectf-gpu \
+  --mode hybrid \
+  --rad https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_20240324T232130/EMIT_L1B_RAD_002_20240324T232130.nc \
+  --weights cache/spectf_cloud_v010.bin \
+  --fastcnn-weights cache/spectf_fastcnn_v2.bin \
+  --out out/sierra_20240324_hybrid.maskbin
+
+# 4. Ultra-fast Distilled 1D-CNN v2 screening mode (0.653 s GPU = 2.01M px/s, 95.83% blind acc!)
 ./bin/spectf-gpu \
   --mode fast-cnn \
   --rad https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_20240324T232130/EMIT_L1B_RAD_002_20240324T232130.nc \
-  --fastcnn-weights cache/spectf_fastcnn_v1.bin \
-  --out out/sierra_20240324_fastcnn.maskbin
+  --fastcnn-weights cache/spectf_fastcnn_v2.bin \
+  --out out/sierra_20240324_fastcnn_v2.maskbin
 
-# 4. Steady-state in-VRAM throughput benchmark (no network wait)
-./bin/spectf-gpu --mode spectf --bench-in-vram 1311552
+# 5. Steady-state in-VRAM throughput benchmark (no network wait)
+./bin/spectf-gpu --mode spectf   --bench-in-vram 1311552
+./bin/spectf-gpu --mode hybrid   --bench-in-vram 1311552
 ./bin/spectf-gpu --mode fast-cnn --bench-in-vram 1311552
 
-# 5. Plug directly into plume-gpu for cloud/cirrus/water-screened methane retrieval!
-../plume-gpu/bin/emit-v3-gpu --rad <URL> --spectf-mask out/sierra_20240324.maskbin ...
+# 6. Plug directly into plume-gpu for cloud/cirrus/water-screened methane retrieval!
+../plume-gpu/bin/emit-v3-gpu --rad <URL> --spectf-mask out/sierra_20240324_hybrid.maskbin ...
 ```
 
 ## Credits & Licensing
