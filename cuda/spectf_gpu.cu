@@ -972,7 +972,7 @@ int main(int argc, char** argv) {
     std::string rad_url, weights_path = "cache/spectf_cloud_v010.bin";
     std::string fastcnn_path = "cache/spectf_fastcnn_v2.bin";
     std::string mode = "spectf";
-    std::string out_mask_path = "out/spectf.maskbin", geotiff_prefix, self_test_bin, self_test_fastcnn_bin;
+    std::string out_mask_path = "out/spectf.maskbin", out_stage1_path, geotiff_prefix, self_test_bin, self_test_fastcnn_bin;
     int max_rows = -1, bench_px = 0;
     float hybrid_lo = 0.08f, hybrid_hi = 0.92f;
 
@@ -984,6 +984,7 @@ int main(int argc, char** argv) {
         else if (a == "--weights") weights_path = next();
         else if (a == "--fastcnn-weights") fastcnn_path = next();
         else if (a == "--out") out_mask_path = next();
+        else if (a == "--out-stage1") out_stage1_path = next();
         else if (a == "--geotiff-prefix") geotiff_prefix = next();
         else if (a == "--max-rows") max_rows = atoi(next().c_str());
         else if (a == "--self-test-toa") self_test_bin = next();
@@ -1301,8 +1302,9 @@ int main(int argc, char** argv) {
            mode_tag, H, W, n_px, sza_sum / std::max((size_t)1, n_px), sqrtf(es2));
 
     // Allocate full-scene compact outputs directly in GPU VRAM (~21 MB total!) — zero per-slab D2H!
-    float   *d_scene_mus = nullptr, *d_scene_prob = nullptr;
+    float   *d_scene_mus = nullptr, *d_scene_prob = nullptr, *d_stage1_prob = nullptr;
     uint8_t *d_scene_c0 = nullptr, *d_scene_c1 = nullptr, *d_scene_c2 = nullptr, *d_scene_c5 = nullptr, *d_scene_bad = nullptr;
+    uint8_t *d_stage1_c5 = nullptr;
     CUDA_CHECK(cudaMalloc(&d_scene_mus,  n_px * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_scene_prob, n_px * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_scene_c0,   n_px));
@@ -1310,6 +1312,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&d_scene_c2,   n_px));
     CUDA_CHECK(cudaMalloc(&d_scene_c5,   n_px));
     CUDA_CHECK(cudaMalloc(&d_scene_bad,  n_px));
+    if (is_hybrid && !out_stage1_path.empty()) {
+        CUDA_CHECK(cudaMalloc(&d_stage1_prob, n_px * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_stage1_c5,   n_px));
+    }
     CUDA_CHECK(cudaMemcpy(d_scene_mus, h_mus.data(), n_px * sizeof(float), cudaMemcpyHostToDevice));
 
     cudaEvent_t ev0, ev1;
@@ -1377,6 +1383,10 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (is_hybrid) {
+                    if (d_stage1_prob) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_stage1_prob + base_p, d_scene_prob + base_p, (size_t)slab_px * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_stage1_c5 + base_p,   d_scene_c5 + base_p,   (size_t)slab_px, cudaMemcpyDeviceToDevice, stream));
+                    }
                     CUDA_CHECK(cudaMemsetAsync(d_unc_cnt, 0, sizeof(int), stream));
                     k_find_uncertain_px<<<(n_val + 255) / 256, 256, 0, stream>>>(
                         d_valid_idx, n_val, d_scene_prob + base_p, d_scene_c0 + base_p,
@@ -1502,6 +1512,25 @@ int main(int argc, char** argv) {
         fwrite(b_bad.data(),       1, n_px, fo);
         fclose(fo);
         printf("[OUT] Wrote %s (%dx%d, %.2f MB)\n", out_mask_path.c_str(), H, W, (48 + n_px * 14.0) / 1e6);
+    }
+    if (d_stage1_prob && !out_stage1_path.empty()) {
+        std::vector<float> s1_prob(n_px);
+        std::vector<uint8_t> s1_c5(n_px);
+        CUDA_CHECK(cudaMemcpy(s1_prob.data(), d_stage1_prob, n_px * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(s1_c5.data(),   d_stage1_c5,   n_px, cudaMemcpyDeviceToHost));
+        FILE* f1 = fopen(out_stage1_path.c_str(), "wb");
+        if (f1) {
+            uint32_t hdr[8] = { MASK_MAGIC, 1u, (uint32_t)H, (uint32_t)W, 1u, 0u, 0u, 0u };
+            float meta[4] = { (float)(gpu_ms_inf + gpu_ms_dma), gpu_ms_edt, (float)wall_s, (float)(sza_sum / std::max((size_t)1, n_px)) };
+            fwrite(hdr, 4, 8, f1); fwrite(meta, 4, 4, f1);
+            fwrite(b0_cloud.data(), 1, n_px, f1); fwrite(b1_cirrus.data(), 1, n_px, f1);
+            fwrite(b2_water.data(), 1, n_px, f1); fwrite(b3_dilated.data(), 1, n_px, f1);
+            fwrite(s1_prob.data(),  4, n_px, f1); fwrite(s1_c5.data(), 1, n_px, f1);
+            fwrite(b6_stf_buf.data(), 4, n_px, f1); fwrite(b_bad.data(), 1, n_px, f1);
+            fclose(f1);
+            printf("[OUT-S1] Wrote Stage-1 FastCNN-v2 %s\n", out_stage1_path.c_str());
+        }
+        cudaFree(d_stage1_prob); cudaFree(d_stage1_c5);
     }
 
     // Optional Native North-Up GLT EPSG:4326 GeoTIFF Export (exact NASA L2A_MASK grid!)

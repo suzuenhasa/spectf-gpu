@@ -41,6 +41,23 @@ Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 g
 | **Band 0: Traditional Cloud (Sandford et al.)** | **`98.95%`** | **`F1 = 0.9659`** | `15.90%` vs NASA `14.85%` (misses 2/3 of thin/edge clouds) |
 | **Band 3 & Band 6: GPU Exact 2-Pass EDT** | **`97.46%`** | **`F1 = 0.9869` / `r = 0.9828`** | Both exact 2D EDTs finish in **`20 ms`** directly in VRAM |
 
+### 5-Continent Out-of-Distribution Stress Test (`9,180,864` Completely Unseen Pixels, Zero Training Overlap!)
+
+To test how well the distilled 1D-CNN generalizes beyond Sierra Nevada, we evaluated both `--mode fast-cnn` (v2) and `--mode hybrid` on **5 brutal, completely unseen global scenes** (Kazakhstan Aral Sea salt pan, India Ganges aerosol haze, Central Mexico volcanic highlands, European Pyrenees winter snow, and Southern Patagonia ice/clouds):
+
+![5-Continent Strict Blind Stress Test](assets/global_blind_test_5scenes.png)
+
+| Unseen Global Scene (`0%` Training Overlap) | Valid Px | NASA `TradCloud` `F1` | Blind `FastCNN-v2` (`0.65s`/scene) | Blind `Hybrid` (`%` escalated) |
+|---|---:|---:|---:|---:|
+| **Aral Sea Salt Pan** (Kazakhstan, `53.1%` cld) | `2.54M` | `0.294` | `83.90%` (`F1=0.862`, `r=0.835`) | **`94.20%`** (`F1=0.944`, `r=0.951` — `50.8%` esc) |
+| **Ganges Valley Haze** (India, `55.6%` cld) | `1.59M` | `0.260` | `86.52%` (`F1=0.886`, `r=0.888`) | **`95.85%`** (`F1=0.964`, `r=0.983` — `57.9%` esc) |
+| **Volcanic Highlands** (Mexico, `14.2%` cld) | `1.35M` | `0.025` | `97.18%` (`F1=0.893`, `r=0.928`) | **`98.59%`** (`F1=0.948`, `r=0.966` — `13.6%` esc) |
+| **Pyrenees Winter Snow** (Europe, `55.9%` cld) | `2.70M` | `0.059` | `87.70%` (`F1=0.876`, `r=0.845`) | **`90.97%`** (`F1=0.912`, `r=0.878` — `6.4%` esc) |
+| **Southern Patagonia Ice** (S. Hem., `33.8%` cld) | `0.99M` | `0.564` | `96.22%` (`F1=0.946`, `r=0.964`) | **`98.42%`** (`F1=0.977`, `r=0.986` — `18.9%` esc) |
+| **Global Aggregate (`9.18M` Unseen Pixels)** | **`9.18M`** | **`0.228`** (`58.0%` acc) | **`88.76%`** (`F1=0.880`, `MAE=0.110`) | **`94.64%`** (`F1=0.940`, `MAE=0.064`) |
+
+> **Honest Takeaway:** Use **`--mode fast-cnn` (`0.65 s`)** for ultra-fast triage/screening (`2.0M px/s`, `4×` higher F1 than NASA `TradCloud`), **`--mode hybrid` (`~1.4–4 s`)** for fast adaptive masking (`94.6%` globally, `98.2–98.6%` on Sierra/Mexico/Patagonia), and **exact `--mode spectf` (`7.05 s`)** whenever you need guaranteed **`99%+` NASA parity** without any distilled overconfidence gaps on exotic thin cirrus/salt-pan atmospheres.
+
 ### Hardware & Correctness Audits
 - **GPU FP64 SASS Audit (`cuobjdump -sass bin/spectf-gpu`):** **`FP64_OPS = 0`**
 - **Memory Safety (`compute-sanitizer --tool memcheck`):** **`ERROR SUMMARY: 0 errors`** across all 3 modes (`spectf`, `fast-cnn`, `hybrid`)
