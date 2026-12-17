@@ -11,7 +11,7 @@
 
 Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 granules directly over HTTPS with **`0.00 GB` disk** and **Zero-CPU-Packing** (`H5Dread` straight into pinned host RAM → async PCIe DMA → `0.01 ms` GPU warp-ballot compaction → direct VRAM EDT), and exports all **7 exact North-Up EPSG:4326 GeoTIFFs** + compact `.maskbin` masks for direct integration with [`plume-gpu`](https://github.com/suzuenhasa/plume-gpu).
 
-Machine-readable benchmark tables: [`benchmarks/spectf_benchmarks.json`](benchmarks/spectf_benchmarks.json) | [`benchmarks/spectf_benchmarks.csv`](benchmarks/spectf_benchmarks.csv)
+Machine-readable benchmark tables & reproducibility pack: [`VALIDATION_REPORT.md`](VALIDATION_REPORT.md) | [`benchmarks/spectf_benchmarks.json`](benchmarks/spectf_benchmarks.json) | [`benchmarks/spectf_benchmarks.csv`](benchmarks/spectf_benchmarks.csv) | [`verify_repro.sh`](verify_repro.sh) | [`Dockerfile`](Dockerfile)
 
 ---
 
@@ -141,6 +141,7 @@ compute-sanitizer --tool memcheck ./bin/spectf-gpu --mode fast-cnn --bench-in-vr
 | File | Format / Size | Contents |
 |---|---|---|
 | `<out>.maskbin` | Compact binary (`~22 MB`) | All 7 mask bands + bad-pixel flag; plugs directly into `plume-gpu --spectf-mask` |
+| `<out>.nc` (`--out-nc`) | NASA `EMIT_L2A_MASK_003` CF-1.8 NetCDF4/HDF5 | Drop-in `/mask [H,W,7]`, `/location/{lat,lon,glt_x,glt_y}`, `/sensor_band_parameters/mask_bands` |
 | `<prefix>_cloud.tif` | EPSG:4326 Float32 GeoTIFF (`~17 MB`) | Band 0: Opaque Traditional Cloud Flag (Sandford et al.) |
 | `<prefix>_cirrus.tif` | EPSG:4326 Float32 GeoTIFF (`~17 MB`) | Band 1: High-Altitude Thin Cirrus (`1.38 µm > 0.10`) |
 | `<prefix>_water.tif` | EPSG:4326 Float32 GeoTIFF (`~17 MB`) | Band 2: Surface Water (`1.00 µm < 0.05`) |

@@ -972,7 +972,7 @@ int main(int argc, char** argv) {
     std::string rad_url, weights_path = "cache/spectf_cloud_v010.bin";
     std::string fastcnn_path = "cache/spectf_fastcnn_v2.bin";
     std::string mode = "spectf";
-    std::string out_mask_path = "out/spectf.maskbin", out_stage1_path, geotiff_prefix, self_test_bin, self_test_fastcnn_bin;
+    std::string out_mask_path = "out/spectf.maskbin", out_stage1_path, out_nc_path, geotiff_prefix, self_test_bin, self_test_fastcnn_bin;
     int max_rows = -1, bench_px = 0;
     float hybrid_lo = 0.08f, hybrid_hi = 0.92f;
 
@@ -985,6 +985,7 @@ int main(int argc, char** argv) {
         else if (a == "--fastcnn-weights") fastcnn_path = next();
         else if (a == "--out") out_mask_path = next();
         else if (a == "--out-stage1") out_stage1_path = next();
+        else if (a == "--out-nc") out_nc_path = next();
         else if (a == "--geotiff-prefix") geotiff_prefix = next();
         else if (a == "--max-rows") max_rows = atoi(next().c_str());
         else if (a == "--self-test-toa") self_test_bin = next();
@@ -1278,7 +1279,7 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> glt_x, glt_y;
     int glt_H = 0, glt_W = 0; double gt[6] = {0}; bool has_glt = false;
-    if (!geotiff_prefix.empty() && H == H_full) {
+    if ((!geotiff_prefix.empty() || !out_nc_path.empty()) && H == H_full) {
         int gxH = 0, gxW = 0, gyH = 0, gyW = 0;
         if (rd2d_i32("location/glt_x", glt_x, gxH, gxW) && rd2d_i32("location/glt_y", glt_y, gyH, gyW) && gxH == gyH && gxW == gyW) {
             hid_t attr = H5Aopen(fid, "geotransform", H5P_DEFAULT);
@@ -1533,8 +1534,89 @@ int main(int argc, char** argv) {
         cudaFree(d_stage1_prob); cudaFree(d_stage1_c5);
     }
 
+    // Optional Drop-In NASA EMIT_L2A_MASK_003 NetCDF4/HDF5 Export (--out-nc file.nc)
+    if (!out_nc_path.empty()) {
+        hid_t nf = H5Fcreate(out_nc_path.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        if (nf >= 0) {
+            auto put_str_attr = [&](hid_t loc, const char* name, const char* val) {
+                hid_t atype = H5Tcopy(H5T_C_S1); H5Tset_size(atype, strlen(val));
+                hid_t as = H5Screate(H5S_SCALAR);
+                hid_t a = H5Acreate2(loc, name, atype, as, H5P_DEFAULT, H5P_DEFAULT);
+                H5Awrite(a, atype, val);
+                H5Aclose(a); H5Sclose(as); H5Tclose(atype);
+            };
+            put_str_attr(nf, "Conventions", "CF-1.8");
+            put_str_attr(nf, "spatial_ref", "EPSG:4326");
+            put_str_attr(nf, "source", "spectf-gpu");
+            put_str_attr(nf, "spectf_mode", mode_tag);
+
+            // /mask [H, W, 7] Float32 matching exact EMIT_L2A_MASK_003 band order!
+            std::vector<float> m7(n_px * 7);
+            for (size_t p = 0; p < n_px; ++p) {
+                float* dst = m7.data() + p * 7;
+                if (b_bad[p]) { for (int k = 0; k < 7; ++k) dst[k] = -9999.0f; }
+                else {
+                    dst[0] = (float)b0_cloud[p];
+                    dst[1] = (float)b1_cirrus[p];
+                    dst[2] = (float)b2_water[p];
+                    dst[3] = (float)b3_dilated[p];
+                    dst[4] = b4_stf_prob[p];
+                    dst[5] = (float)b5_stf_flag[p];
+                    dst[6] = b6_stf_buf[p];
+                }
+            }
+            hsize_t md3[3] = { (hsize_t)H, (hsize_t)W, 7 };
+            hid_t ms = H5Screate_simple(3, md3, nullptr);
+            hid_t md = H5Dcreate2(nf, "mask", H5T_IEEE_F32LE, ms, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            H5Dwrite(md, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, m7.data());
+            float fv = -9999.0f;
+            hid_t fvs = H5Screate(H5S_SCALAR);
+            hid_t fva = H5Acreate2(md, "_FillValue", H5T_IEEE_F32LE, fvs, H5P_DEFAULT, H5P_DEFAULT);
+            H5Awrite(fva, H5T_NATIVE_FLOAT, &fv); H5Aclose(fva); H5Sclose(fvs);
+            H5Dclose(md); H5Sclose(ms);
+
+            // /sensor_band_parameters/mask_bands
+            hid_t gsbp = H5Gcreate2(nf, "sensor_band_parameters", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            const char* bnames[7] = {
+                "Cloud Flag", "Cirrus Flag", "Water Flag", "Dilated Cloud Flag",
+                "SpecTf-Cloud Probability", "SpecTf-Cloud Flag", "SpecTf-Buffer Distance"
+            };
+            hsize_t nb7 = 7;
+            hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, H5T_VARIABLE); H5Tset_cset(st, H5T_CSET_UTF8);
+            hid_t bs = H5Screate_simple(1, &nb7, nullptr);
+            hid_t bd = H5Dcreate2(gsbp, "mask_bands", st, bs, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            H5Dwrite(bd, st, H5S_ALL, H5S_ALL, H5P_DEFAULT, bnames);
+            H5Dclose(bd); H5Sclose(bs); H5Tclose(st); H5Gclose(gsbp);
+
+            // /location/{lat, lon, glt_x, glt_y}
+            hid_t gloc = H5Gcreate2(nf, "location", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            hsize_t ld2[2] = { (hsize_t)H, (hsize_t)W };
+            hid_t ls = H5Screate_simple(2, ld2, nullptr);
+            hid_t dla = H5Dcreate2(gloc, "lat", H5T_IEEE_F64LE, ls, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            H5Dwrite(dla, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, lat_f.data()); H5Dclose(dla);
+            hid_t dlo = H5Dcreate2(gloc, "lon", H5T_IEEE_F64LE, ls, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            H5Dwrite(dlo, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, lon_f.data()); H5Dclose(dlo);
+            H5Sclose(ls);
+            if (has_glt) {
+                hsize_t gd2[2] = { (hsize_t)glt_H, (hsize_t)glt_W };
+                hid_t gs = H5Screate_simple(2, gd2, nullptr);
+                hid_t dgx = H5Dcreate2(gloc, "glt_x", H5T_STD_I32LE, gs, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                H5Dwrite(dgx, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, glt_x.data()); H5Dclose(dgx);
+                hid_t dgy = H5Dcreate2(gloc, "glt_y", H5T_STD_I32LE, gs, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+                H5Dwrite(dgy, H5T_NATIVE_INT32, H5S_ALL, H5S_ALL, H5P_DEFAULT, glt_y.data()); H5Dclose(dgy);
+                H5Sclose(gs);
+                hsize_t gt6 = 6; hid_t gts = H5Screate_simple(1, &gt6, nullptr);
+                hid_t gta = H5Acreate2(nf, "geotransform", H5T_IEEE_F64LE, gts, H5P_DEFAULT, H5P_DEFAULT);
+                H5Awrite(gta, H5T_NATIVE_DOUBLE, gt); H5Aclose(gta); H5Sclose(gts);
+            }
+            H5Gclose(gloc);
+            H5Fclose(nf);
+            printf("[NETCDF4] Wrote drop-in NASA EMIT_L2A_MASK_003 CF-1.8 HDF5/NetCDF4: %s (%dx%dx7)\n", out_nc_path.c_str(), H, W);
+        }
+    }
+
     // Optional Native North-Up GLT EPSG:4326 GeoTIFF Export (exact NASA L2A_MASK grid!)
-    if (has_glt) {
+    if (has_glt && !geotiff_prefix.empty()) {
         size_t ng = (size_t)glt_H * glt_W;
         std::vector<float> ortho(ng);
         auto exp_u8 = [&](const std::string& suf, const std::vector<uint8_t>& src) {
