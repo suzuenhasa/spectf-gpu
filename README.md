@@ -90,13 +90,14 @@ compute-sanitizer --tool memcheck ./bin/spectf-gpu --mode hybrid   --bench-in-vr
 compute-sanitizer --tool memcheck ./bin/spectf-gpu --mode fast-cnn --bench-in-vram 4096
 ```
 
-### Mode 1: Exact NASA `SpecTf` + All 7 GeoTIFFs (`--mode spectf`)
+### Mode 1: Exact NASA `SpecTf` + All 7 GeoTIFFs + Drop-In NetCDF4 (`--mode spectf`)
+Accepts **any EMIT granule ID** (`EMIT_L1B_RAD_002_...`, `EMIT_L2A_MASK_003_...`), **bare timestamp** (`20230616T211419`), **full HTTPS URL**, or **local `.nc` file** (just set `export EARTHDATA_TOKEN=<token>` or save to `~/.earthdata_token` for remote granules):
 ```bash
 ./bin/spectf-gpu \
   --mode spectf \
-  --rad https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_20230616T211419/EMIT_L1B_RAD_002_20230616T211419.nc \
-  --weights cache/spectf_cloud_v010.bin \
+  --granule EMIT_L1B_RAD_002_20230616T211419 \
   --out out/permian_20230616_spectf.maskbin \
+  --out-nc out/permian_20230616_l2a_mask.nc \
   --geotiff-prefix out/permian_20230616_spectf
 ```
 **Sample Output:**

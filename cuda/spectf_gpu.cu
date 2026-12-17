@@ -958,14 +958,30 @@ static float compute_sza_and_es2(int year, int month, int day, int hour, int min
 }
 
 static bool parse_emit_timestamp(const std::string& path, int& Y, int& M, int& D, int& h, int& m, int& s) {
-    size_t pos = path.find("_20");
-    while (pos != std::string::npos && pos + 16 < path.size()) {
-        if (path[pos + 9] == 'T' && std::isdigit(path[pos + 1])) {
-            if (sscanf(path.c_str() + pos + 1, "%4d%2d%2dT%2d%2d%2d", &Y, &M, &D, &h, &m, &s) == 6) return true;
+    for (size_t pos = 0; pos + 15 <= path.size(); ++pos) {
+        if (path[pos] == '2' && path[pos + 1] == '0' && path[pos + 8] == 'T' &&
+            std::isdigit((unsigned char)path[pos + 2]) && std::isdigit((unsigned char)path[pos + 9])) {
+            if (sscanf(path.c_str() + pos, "%4d%2d%2dT%2d%2d%2d", &Y, &M, &D, &h, &m, &s) == 6) return true;
         }
-        pos = path.find("_20", pos + 1);
     }
     return false;
+}
+
+// Accepts a full https:// URL, local .nc path, any EMIT granule ID (e.g. EMIT_L1B_RAD_002_20240324T232130
+// or EMIT_L2A_MASK_003_20240324T232130), or a bare timestamp (20240324T232130) -> resolves to LP DAAC URL!
+static std::string resolve_emit_rad_input(const std::string& in) {
+    if (in.empty()) return in;
+    if (in.rfind("http://", 0) == 0 || in.rfind("https://", 0) == 0 || in.rfind("s3://", 0) == 0) return in;
+    if (FILE* f = fopen(in.c_str(), "rb")) { fclose(f); return in; }
+    int Y, M, D, h, m, s;
+    if (parse_emit_timestamp(in, Y, M, D, h, m, s)) {
+        char ts[32];
+        snprintf(ts, sizeof(ts), "%04d%02d%02dT%02d%02d%02d", Y, M, D, h, m, s);
+        std::string url = std::string("https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/EMITL1BRAD.002/EMIT_L1B_RAD_002_") + ts + "/EMIT_L1B_RAD_002_" + ts + ".nc";
+        printf("[RESOLVE] Granule '%s' -> %s\n", in.c_str(), url.c_str());
+        return url;
+    }
+    return in;
 }
 
 int main(int argc, char** argv) {
@@ -979,7 +995,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() { return (i + 1 < argc) ? std::string(argv[++i]) : std::string(); };
-        if (a == "--rad") rad_url = next();
+        if (a == "--rad" || a == "--granule") rad_url = next();
         else if (a == "--mode") mode = next();
         else if (a == "--weights") weights_path = next();
         else if (a == "--fastcnn-weights") fastcnn_path = next();
@@ -1245,14 +1261,20 @@ int main(int argc, char** argv) {
     }
 
     if (rad_url.empty()) {
-        fprintf(stderr, "Usage: spectf-gpu --rad <EMIT_L1B_RAD.nc | https://...> [--mode spectf|fast-cnn|hybrid] [--hybrid-lo 0.08] [--hybrid-hi 0.92] [--weights cache/spectf_cloud_v010.bin] [--fastcnn-weights cache/spectf_fastcnn_v2.bin] [--out out.maskbin] [--geotiff-prefix out/scene]\n");
+        fprintf(stderr, "Usage: spectf-gpu --granule <EMIT_L1B_RAD_002_YYYYMMDDTHHMMSS | YYYYMMDDTHHMMSS | local.nc | https://...> [--mode spectf|hybrid|fast-cnn] [--out out.maskbin] [--out-nc out.nc] [--geotiff-prefix out/scene]\n");
         return 1;
     }
+    rad_url = resolve_emit_rad_input(rad_url);
 
     // Stream raw EMIT_L1B_RAD zero-disk into pinned RAM -> GPU Zero-CPU-Packing pipeline!
     auto t_io0 = std::chrono::steady_clock::now();
     hid_t fid = s5p_s3::open_h5_readonly(rad_url);
-    if (fid < 0) { fprintf(stderr, "[ERR] Cannot open %s\n", rad_url.c_str()); return 1; }
+    if (fid < 0) {
+        fprintf(stderr, "[ERR] Cannot open %s\n", rad_url.c_str());
+        if (rad_url.find("earthdatacloud.nasa.gov") != std::string::npos)
+            fprintf(stderr, "[HINT] Set EARTHDATA_TOKEN=<NASA_Earthdata_Bearer_Token> or save it to ~/.earthdata_token\n");
+        return 1;
+    }
 
     auto rd2d_f64 = [&](const char* p, std::vector<double>& v, int& Hr, int& Wr) {
         hid_t d = H5Dopen2(fid, p, H5P_DEFAULT); if (d < 0) return false;
