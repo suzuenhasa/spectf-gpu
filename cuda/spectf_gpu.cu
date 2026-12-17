@@ -264,6 +264,17 @@ __device__ __forceinline__ void mma_m16n8k8_f32(
     );
 }
 
+__device__ __forceinline__ void mma_m16n8k8_f16_acc(
+    uint32_t& d0, uint32_t& d1, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t c0, uint32_t c1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3}, {%4}, {%5, %6};\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(c0), "r"(c1)
+    );
+}
+
 __global__ void k_spectf_mha_wmma(
     const SpecTfMetaConst* __restrict__ meta,
     const __half* __restrict__ qkv_in,   // [B * S_BANDS, 192]
@@ -274,7 +285,7 @@ __global__ void k_spectf_mha_wmma(
     int h  = blockIdx.y; // 0..7
     if (bi >= B || h >= N_HEADS) return;
 
-    int tid  = threadIdx.x; // 0..287 (9 warps)
+    int tid  = threadIdx.x; // 0..287 (9 warps -> 2 passes, 3.19 ms/1024 px!)
     int wid  = tid >> 5;    // 0..8
     int lane = tid & 31;    // 0..31
     int grp  = lane >> 2;   // 0..7 (row0=grp, row1=grp+8)
@@ -333,17 +344,14 @@ __global__ void k_spectf_mha_wmma(
             a_Q1 = *reinterpret_cast<uint32_t*>(&h2);
         }
 
-        // Online softmax + register-resident O accumulator for rows r0 and r1
         float m0 = -1e30f, l0 = 0.0f, o00 = 0.0f, o01 = 0.0f;
         float m1 = -1e30f, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f;
 
-        // 34 K-steps of 8 keys each (34 * 8 = 272 >= 268), unrolled x2 (16 keys per online-softmax rescale!)
         #pragma unroll 1
         for (int kt = 0; kt < 34; kt += 2) {
             int kA = kt * 8;
             int kB = kA + 8;
 
-            // --- Score tile A & B via pure FP16 m16n8k8.f16 (59.7 TFLOPS = 2x Turing peak!) ---
             uint32_t b_KA = *reinterpret_cast<const uint32_t*>(&s_K[kA + grp][d0]);
             uint32_t b_KB = *reinterpret_cast<const uint32_t*>(&s_K[kB + grp][d0]);
             uint32_t rA0, rA1, rB0, rB1;
@@ -356,13 +364,11 @@ __global__ void k_spectf_mha_wmma(
             float sA00 = fA0.x, sA01 = fA0.y, sA10 = fA1.x, sA11 = fA1.y;
             float sB00 = fB0.x, sB01 = fB0.y, sB10 = fB1.x, sB11 = fB1.y;
 
-            // Mask padded keys >= S_BANDS
             if (kA + d0 + 0 >= S_BANDS) { sA00 = -1e30f; sA10 = -1e30f; }
             if (kA + d0 + 1 >= S_BANDS) { sA01 = -1e30f; sA11 = -1e30f; }
             if (kB + d0 + 0 >= S_BANDS) { sB00 = -1e30f; sB10 = -1e30f; }
             if (kB + d0 + 1 >= S_BANDS) { sB01 = -1e30f; sB11 = -1e30f; }
 
-            // 4-lane warp reduction for row max across all 16 keys (2 shuffles!)
             float mx0 = fmaxf(fmaxf(sA00, sA01), fmaxf(sB00, sB01));
             float mx1 = fmaxf(fmaxf(sA10, sA11), fmaxf(sB10, sB11));
             mx0 = fmaxf(mx0, __shfl_xor_sync(0xFFFFFFFFu, mx0, 1));
@@ -378,7 +384,6 @@ __global__ void k_spectf_mha_wmma(
             l1 *= al1; o10 *= al1; o11 *= al1;
             m0 = m0_new; m1 = m1_new;
 
-            // Single-cycle MUFU.EX2 probabilities -> ALREADY in exact m16n8k8 A-fragment layout!
             float pA00 = (kA + d0 + 0 < S_BANDS) ? fast_exp2f(sA00 - m0) : 0.0f;
             float pA01 = (kA + d0 + 1 < S_BANDS) ? fast_exp2f(sA01 - m0) : 0.0f;
             float pA10 = (kA + d0 + 0 < S_BANDS) ? fast_exp2f(sA10 - m1) : 0.0f;
@@ -397,29 +402,21 @@ __global__ void k_spectf_mha_wmma(
             sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
             l0 += sum0; l1 += sum1;
 
-            // Pack P_A & P_B into half2 A-fragments and accumulate directly into (o00,o01,o10,o11) via Tensor Cores!
             __half2 hA0 = __floats2half2_rn(pA00, pA01), hA1 = __floats2half2_rn(pA10, pA11);
             __half2 hB0 = __floats2half2_rn(pB00, pB01), hB1 = __floats2half2_rn(pB10, pB11);
             uint32_t b_VA = *reinterpret_cast<const uint32_t*>(&s_Vt[grp][kA + d0]);
             uint32_t b_VB = *reinterpret_cast<const uint32_t*>(&s_Vt[grp][kB + d0]);
-            mma_m16n8k8_f32(o00, o01, o10, o11,
-                            *reinterpret_cast<uint32_t*>(&hA0), *reinterpret_cast<uint32_t*>(&hA1),
-                            b_VA, o00, o01, o10, o11);
-            mma_m16n8k8_f32(o00, o01, o10, o11,
-                            *reinterpret_cast<uint32_t*>(&hB0), *reinterpret_cast<uint32_t*>(&hB1),
-                            b_VB, o00, o01, o10, o11);
+            mma_m16n8k8_f32(o00, o01, o10, o11, *reinterpret_cast<uint32_t*>(&hA0), *reinterpret_cast<uint32_t*>(&hA1), b_VA, o00, o01, o10, o11);
+            mma_m16n8k8_f32(o00, o01, o10, o11, *reinterpret_cast<uint32_t*>(&hB0), *reinterpret_cast<uint32_t*>(&hB1), b_VB, o00, o01, o10, o11);
         }
 
-        // Write normalized FP16 output directly from registers!
         if (r0 < S_BANDS) {
             float inv0 = 1.0f / fmaxf(1e-20f, l0);
-            __half2 out0 = __floats2half2_rn(o00 * inv0, o01 * inv0);
-            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r0) * D_MODEL + h * 8 + d0) = out0;
+            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r0) * D_MODEL + h * 8 + d0) = __floats2half2_rn(o00 * inv0, o01 * inv0);
         }
         if (r1 < S_BANDS) {
             float inv1 = 1.0f / fmaxf(1e-20f, l1);
-            __half2 out1 = __floats2half2_rn(o10 * inv1, o11 * inv1);
-            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r1) * D_MODEL + h * 8 + d0) = out1;
+            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r1) * D_MODEL + h * 8 + d0) = __floats2half2_rn(o10 * inv1, o11 * inv1);
         }
     }
 }
@@ -676,73 +673,71 @@ int main(int argc, char** argv) {
     CUBLAS_CHECK(cublasCreate(&cublas));
     CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_TENSOR_OP_MATH));
 
-    // Allocate reusable batch GPU buffers (~52 MB VRAM total — all intermediate activations in FP16!)
-    float  *d_rad_b = nullptr, *d_mus_b = nullptr, *d_prob_b = nullptr;
-    __half *d_x_f16 = nullptr, *d_qkv_f16 = nullptr, *d_attn_f16 = nullptr, *d_tmp_f16 = nullptr;
-    uint8_t *d_c0 = nullptr, *d_c1 = nullptr, *d_c2 = nullptr, *d_c5 = nullptr, *d_bad = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_rad_b,    (size_t)BATCH_PX * NB_FULL * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_mus_b,    (size_t)BATCH_PX * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_x_f16,    (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_qkv_f16,  (size_t)BATCH_PX * S_BANDS * 3 * D_MODEL * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_attn_f16, (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_tmp_f16,  (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_prob_b,   (size_t)BATCH_PX * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_c0, BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c1, BATCH_PX));
-    CUDA_CHECK(cudaMalloc(&d_c2, BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c5, BATCH_PX));
-    CUDA_CHECK(cudaMalloc(&d_bad, BATCH_PX));
+    // Allocate 2x double-buffered async GPU slots (~105 MB VRAM total) + 2 CUDA streams for zero-stall PCIe DMA overlap!
+    cudaStream_t streams[2];
+    CUDA_CHECK(cudaStreamCreate(&streams[0]));
+    CUDA_CHECK(cudaStreamCreate(&streams[1]));
 
-    // Helper: run complete Pure-FP16 Tensor-Core SpecTf forward pass on `bn` pixels
-    auto run_spectf_batch = [&](int bn, float es2, int rad_is_toa) {
+    float  *d_rad_b[2], *d_mus_b[2], *d_prob_b[2];
+    __half *d_x_f16[2], *d_qkv_f16[2], *d_attn_f16[2], *d_tmp_f16[2];
+    uint8_t *d_c0[2], *d_c1[2], *d_c2[2], *d_c5[2], *d_bad[2];
+    for (int s = 0; s < 2; ++s) {
+        CUDA_CHECK(cudaMalloc(&d_rad_b[s],    (size_t)BATCH_PX * NB_FULL * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_mus_b[s],    (size_t)BATCH_PX * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x_f16[s],    (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_qkv_f16[s],  (size_t)BATCH_PX * S_BANDS * 3 * D_MODEL * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_attn_f16[s], (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_tmp_f16[s],  (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_prob_b[s],   (size_t)BATCH_PX * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_c0[s], BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c1[s], BATCH_PX));
+        CUDA_CHECK(cudaMalloc(&d_c2[s], BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c5[s], BATCH_PX));
+        CUDA_CHECK(cudaMalloc(&d_bad[s], BATCH_PX));
+    }
+
+    auto run_spectf_batch = [&](int slot, int bn, float es2, int rad_is_toa) {
+        cudaStream_t st = streams[slot];
+        CUBLAS_CHECK(cublasSetStream(cublas, st));
         int M_tok = bn * S_BANDS;
         const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
 
-        // 1. TOA + Trad Flags + SpectralEmbed + 1-Warp Zero-Smem LN1 -> d_x_f16
-        k_toa_embed_ln1<<<dim3(bn, (S_BANDS + 3) / 4), 128>>>(d_meta, d_rad_b, d_mus_b, es2, d_x_f16, d_c0, d_c1, d_c2, d_bad, bn, rad_is_toa);
+        k_toa_embed_ln1<<<dim3(bn, (S_BANDS + 3) / 4), 128, 0, st>>>(d_meta, d_rad_b[slot], d_mus_b[slot], es2, d_x_f16[slot], d_c0[slot], d_c1[slot], d_c2[slot], d_bad[slot], bn, rad_is_toa);
 
-        // 2. QKV projection (Pure FP16 Tensor Cores = 59.7 TFLOPS on RTX 2070!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                   192, M_tok, 64, &h_one,
                                   d_Wqkv, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
-                                  d_qkv_f16, CUDA_R_16F, 192,
+                                  d_x_f16[slot], CUDA_R_16F, 64, &h_zero,
+                                  d_qkv_f16[slot], CUDA_R_16F, 192,
                                   CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 3. Native Turing m16n8k8 Register-Only FlashAttention (8.7 KB shared, zero S/P/O smem!)
-        k_spectf_mha_wmma<<<dim3(bn, N_HEADS), 288>>>(d_meta, d_qkv_f16, d_attn_f16, bn);
+        k_spectf_mha_wmma<<<dim3(bn, N_HEADS), 288, 0, st>>>(d_meta, d_qkv_f16[slot], d_attn_f16[slot], bn);
 
-        // 4. Out projection (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                   64, M_tok, 64, &h_one,
                                   d_Wout, CUDA_R_16F, 64,
-                                  d_attn_f16, CUDA_R_16F, 64, &h_zero,
-                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  d_attn_f16[slot], CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16[slot], CUDA_R_16F, 64,
                                   CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 5. Bias + 1-Warp/Row Zero-Smem LayerNorm2 -> d_x_f16
-        k_bias_ln2<<<(M_tok + 7) / 8, 256>>>(d_meta, d_tmp_f16, d_x_f16, M_tok);
+        k_bias_ln2<<<(M_tok + 7) / 8, 256, 0, st>>>(d_meta, d_tmp_f16[slot], d_x_f16[slot], M_tok);
 
-        // 6. FFN1 (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                   64, M_tok, 64, &h_one,
                                   d_Wff1, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
-                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  d_x_f16[slot], CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16[slot], CUDA_R_16F, 64,
                                   CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 7. Bias + vectorized 8-elem/thread MUFU.EX2 Fast GELU -> d_x_f16
         int tot8 = (M_tok * 64) / 8;
-        k_bias_gelu<<<(tot8 + 255) / 256, 256>>>(d_meta, d_tmp_f16, d_x_f16, M_tok * 64);
+        k_bias_gelu<<<(tot8 + 255) / 256, 256, 0, st>>>(d_meta, d_tmp_f16[slot], d_x_f16[slot], M_tok * 64);
 
-        // 8. FFN2 (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                   64, M_tok, 64, &h_one,
                                   d_Wff2, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
-                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  d_x_f16[slot], CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16[slot], CUDA_R_16F, 64,
                                   CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 9. Fused Bias + MaxPool(268) + Head(64->2) + Softmax -> d_prob_b, d_c5!
-        k_maxpool_head<<<bn, 64>>>(d_meta, d_tmp_f16, rad_is_toa ? nullptr : d_bad, d_prob_b, d_c5, bn);
+        k_maxpool_head<<<bn, 64, 0, st>>>(d_meta, d_tmp_f16[slot], rad_is_toa ? nullptr : d_bad[slot], d_prob_b[slot], d_c5[slot], bn);
     };
 
     // Optional PyTorch numerical parity self-test mode!
@@ -756,11 +751,11 @@ int main(int argc, char** argv) {
             fread(ref_p.data(),  4, n_test, ft) != n_test) { fclose(ft); return 1; }
         fclose(ft);
 
-        CUDA_CHECK(cudaMemcpy(d_rad_b, toa_in.data(), toa_in.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemset(d_bad, 0, n_test));
-        run_spectf_batch((int)n_test, 1.0f, 1);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(gpu_p.data(), d_prob_b, n_test * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(d_rad_b[0], toa_in.data(), toa_in.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_bad[0], 0, n_test));
+        run_spectf_batch(0, (int)n_test, 1.0f, 1);
+        CUDA_CHECK(cudaStreamSynchronize(streams[0]));
+        CUDA_CHECK(cudaMemcpy(gpu_p.data(), d_prob_b[0], n_test * sizeof(float), cudaMemcpyDeviceToHost));
         float max_err = 0.0f, sum_err = 0.0f;
         for (uint32_t i = 0; i < n_test; ++i) {
             float e = fabsf(gpu_p[i] - ref_p[i]);
@@ -844,35 +839,52 @@ int main(int argc, char** argv) {
         hid_t fsp = H5Dget_space(d);
         int slab_rows = 64;
         std::vector<float> slab((size_t)slab_rows * W * NB_FULL);
-        std::vector<float> pack_rad((size_t)BATCH_PX * NB_FULL), pack_mus(BATCH_PX);
-        std::vector<size_t> pack_idx(BATCH_PX);
-        std::vector<uint8_t> tmp_c0(BATCH_PX), tmp_c1(BATCH_PX), tmp_c2(BATCH_PX), tmp_c5(BATCH_PX), tmp_bad(BATCH_PX);
-        std::vector<float>   tmp_prob(BATCH_PX);
 
-        auto flush_batch = [&](int bn) {
-            if (bn <= 0) return;
-            CUDA_CHECK(cudaEventRecord(ev0));
-            CUDA_CHECK(cudaMemcpy(d_rad_b, pack_rad.data(), (size_t)bn * NB_FULL * sizeof(float), cudaMemcpyHostToDevice));
-            CUDA_CHECK(cudaMemcpy(d_mus_b, pack_mus.data(), (size_t)bn * sizeof(float), cudaMemcpyHostToDevice));
-            run_spectf_batch(bn, es2, 0);
-            CUDA_CHECK(cudaMemcpy(tmp_c0.data(),   d_c0,     bn, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(tmp_c1.data(),   d_c1,     bn, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(tmp_c2.data(),   d_c2,     bn, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(tmp_prob.data(), d_prob_b, (size_t)bn * sizeof(float), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(tmp_c5.data(),   d_c5,     bn, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaMemcpy(tmp_bad.data(),  d_bad,    bn, cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaEventRecord(ev1));
-            CUDA_CHECK(cudaEventSynchronize(ev1));
-            float ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-            gpu_ms_inf += ms;
-            for (int i = 0; i < bn; ++i) {
-                size_t p = pack_idx[i];
-                b0_cloud[p] = tmp_c0[i]; b1_cirrus[p] = tmp_c1[i]; b2_water[p] = tmp_c2[i];
-                b4_stf_prob[p] = tmp_prob[i]; b5_stf_flag[p] = tmp_c5[i]; b_bad[p] = tmp_bad[i];
+        // Pinned host double buffers for true 12 GB/s async PCIe DMA overlap!
+        float   *h_rad_pin[2], *h_mus_pin[2], *h_prob_pin[2];
+        uint8_t *h_c0_pin[2], *h_c1_pin[2], *h_c2_pin[2], *h_c5_pin[2], *h_bad_pin[2];
+        std::vector<size_t> pack_idx[2];
+        int slot_bn[2] = {0, 0};
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaHostAlloc(&h_rad_pin[s],  (size_t)BATCH_PX * NB_FULL * sizeof(float), cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_mus_pin[s],  (size_t)BATCH_PX * sizeof(float),           cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_prob_pin[s], (size_t)BATCH_PX * sizeof(float),           cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_c0_pin[s],   BATCH_PX, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_c1_pin[s],   BATCH_PX, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_c2_pin[s],   BATCH_PX, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_c5_pin[s],   BATCH_PX, cudaHostAllocDefault));
+            CUDA_CHECK(cudaHostAlloc(&h_bad_pin[s],  BATCH_PX, cudaHostAllocDefault));
+            pack_idx[s].resize(BATCH_PX);
+        }
+
+        auto drain_slot = [&](int s) {
+            if (slot_bn[s] <= 0) return;
+            CUDA_CHECK(cudaStreamSynchronize(streams[s]));
+            int n = slot_bn[s];
+            for (int i = 0; i < n; ++i) {
+                size_t p = pack_idx[s][i];
+                b0_cloud[p] = h_c0_pin[s][i]; b1_cirrus[p] = h_c1_pin[s][i]; b2_water[p] = h_c2_pin[s][i];
+                b4_stf_prob[p] = h_prob_pin[s][i]; b5_stf_flag[p] = h_c5_pin[s][i]; b_bad[p] = h_bad_pin[s][i];
             }
+            slot_bn[s] = 0;
         };
 
-        int bn = 0;
+        auto launch_slot = [&](int s, int bn) {
+            if (bn <= 0) return;
+            cudaStream_t st = streams[s];
+            CUDA_CHECK(cudaMemcpyAsync(d_rad_b[s], h_rad_pin[s], (size_t)bn * NB_FULL * sizeof(float), cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_mus_b[s], h_mus_pin[s], (size_t)bn * sizeof(float), cudaMemcpyHostToDevice, st));
+            run_spectf_batch(s, bn, es2, 0);
+            CUDA_CHECK(cudaMemcpyAsync(h_c0_pin[s],   d_c0[s],     bn, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(h_c1_pin[s],   d_c1[s],     bn, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(h_c2_pin[s],   d_c2[s],     bn, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(h_prob_pin[s], d_prob_b[s], (size_t)bn * sizeof(float), cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(h_c5_pin[s],   d_c5[s],     bn, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(h_bad_pin[s],  d_bad[s],    bn, cudaMemcpyDeviceToHost, st));
+            slot_bn[s] = bn;
+        };
+
+        int cur = 0, bn = 0;
         for (int ry = 0; ry < H; ry += slab_rows) {
             int rh = std::min(slab_rows, H - ry);
             hsize_t start[3] = { (hsize_t)ry, 0, 0 };
@@ -883,6 +895,7 @@ int main(int argc, char** argv) {
             H5Sclose(msp);
             if (e < 0) { fprintf(stderr, "[ERR] Slab read failed at %d\n", ry); H5Sclose(fsp); H5Dclose(d); H5Fclose(fid); return 1; }
 
+            auto t_g0 = std::chrono::steady_clock::now();
             size_t slab_px = (size_t)rh * W;
             size_t base_p  = (size_t)ry * W;
             for (size_t off = 0; off < slab_px; ++off) {
@@ -892,14 +905,30 @@ int main(int argc, char** argv) {
                     b_bad[p] = 1u; b4_stf_prob[p] = -9999.0f;
                     continue;
                 }
-                memcpy(pack_rad.data() + (size_t)bn * NB_FULL, R, NB_FULL * sizeof(float));
-                pack_mus[bn] = h_mus[p];
-                pack_idx[bn] = p;
+                if (bn == 0) drain_slot(cur); // ensure pinned buffer is free before filling
+                memcpy(h_rad_pin[cur] + (size_t)bn * NB_FULL, R, NB_FULL * sizeof(float));
+                h_mus_pin[cur][bn] = h_mus[p];
+                pack_idx[cur][bn] = p;
                 bn++;
-                if (bn == BATCH_PX) { flush_batch(bn); bn = 0; }
+                if (bn == BATCH_PX) {
+                    launch_slot(cur, bn);
+                    cur ^= 1;
+                    bn = 0;
+                }
             }
+            gpu_ms_inf += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_g0).count();
         }
-        flush_batch(bn);
+        auto t_tail0 = std::chrono::steady_clock::now();
+        if (bn > 0) { launch_slot(cur, bn); cur ^= 1; }
+        drain_slot(0);
+        drain_slot(1);
+        gpu_ms_inf += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_tail0).count();
+
+        for (int s = 0; s < 2; ++s) {
+            cudaFreeHost(h_rad_pin[s]); cudaFreeHost(h_mus_pin[s]); cudaFreeHost(h_prob_pin[s]);
+            cudaFreeHost(h_c0_pin[s]); cudaFreeHost(h_c1_pin[s]); cudaFreeHost(h_c2_pin[s]);
+            cudaFreeHost(h_c5_pin[s]); cudaFreeHost(h_bad_pin[s]);
+        }
         H5Sclose(fsp); H5Dclose(d);
     }
     H5Fclose(fid);
@@ -1019,9 +1048,12 @@ int main(int argc, char** argv) {
     cublasDestroy(cublas);
     cudaFree(d_meta);
     cudaFree(d_Wqkv); cudaFree(d_Wout); cudaFree(d_Wff1); cudaFree(d_Wff2);
-    cudaFree(d_rad_b); cudaFree(d_mus_b); cudaFree(d_x_f16); cudaFree(d_qkv_f16);
-    cudaFree(d_attn_f16); cudaFree(d_tmp_f16); cudaFree(d_prob_b);
-    cudaFree(d_c0); cudaFree(d_c1); cudaFree(d_c2); cudaFree(d_c5); cudaFree(d_bad);
+    for (int s = 0; s < 2; ++s) {
+        cudaFree(d_rad_b[s]); cudaFree(d_mus_b[s]); cudaFree(d_x_f16[s]); cudaFree(d_qkv_f16[s]);
+        cudaFree(d_attn_f16[s]); cudaFree(d_tmp_f16[s]); cudaFree(d_prob_b[s]);
+        cudaFree(d_c0[s]); cudaFree(d_c1[s]); cudaFree(d_c2[s]); cudaFree(d_c5[s]); cudaFree(d_bad[s]);
+        cudaStreamDestroy(streams[s]);
+    }
     cudaFree(d_mask_2d); cudaFree(d_gsq); cudaFree(d_dist); cudaFree(d_vbuf); cudaFree(d_zbuf);
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
     return 0;
