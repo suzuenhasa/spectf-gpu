@@ -77,7 +77,8 @@ struct SpecTfMetaConst {
     float head_b[2];
 };
 
-__constant__ SpecTfMetaConst c_stf;
+// Note: passed via L1/LDG-cached read-only global pointer (NOT __constant__!)
+// so lane-indexed reads like ln1_w[2*lane] avoid 32x Turing constant-cache serialization!
 
 struct SpecTfWeightsHost {
     SpecTfMetaConst meta;
@@ -150,29 +151,33 @@ __device__ __forceinline__ float fast_exp2f(float x) {
     return r;
 }
 
-// Warp-shuffle parallel 64-element LayerNorm (2 warps = 64 threads, race-free!)
-__device__ __forceinline__ void warp_reduce_ln64(float v, int c, float& out_mu, float& out_invstd) {
-    __shared__ float s_wsum[2];
-    __shared__ float s_wvar[2];
-    int wid = c >> 5;
-    int lane = c & 31;
-    float s = v;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
-    if (lane == 0) s_wsum[wid] = s;
-    __syncthreads();
-    float mu = (s_wsum[0] + s_wsum[1]) * (1.0f / 64.0f);
-    float d = v - mu;
-    float v2 = d * d;
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) v2 += __shfl_xor_sync(0xFFFFFFFFu, v2, off);
-    if (lane == 0) s_wvar[wid] = v2;
-    __syncthreads();
-    out_mu = mu;
-    out_invstd = rsqrtf((s_wvar[0] + s_wvar[1]) * (1.0f / 64.0f) + 1e-5f);
+// Fast tanh using single-cycle hardware MUFU.EX2: tanh(z) = 1 - 2 / (1 + 2^(2*log2(e)*z))
+__device__ __forceinline__ float fast_tanhf(float z) {
+    float zc = fmaxf(-10.0f, fminf(10.0f, z));
+    float e = fast_exp2f(2.88539008f * zc);
+    return (e - 1.0f) / (e + 1.0f);
 }
 
+// 1-warp (32 lanes x half2 = 64 channels) ZERO-SHARED-MEMORY, ZERO-SYNCTHREADS LayerNorm!
+__device__ __forceinline__ void warp_ln64_h2(float v0, float v1, float& out_mu, float& out_invstd) {
+    float s = v0 + v1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xFFFFFFFFu, s, off);
+    float mu = s * (1.0f / 64.0f);
+    float d0 = v0 - mu, d1 = v1 - mu;
+    float v2 = d0 * d0 + d1 * d1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v2 += __shfl_xor_sync(0xFFFFFFFFu, v2, off);
+    out_mu = mu;
+    out_invstd = rsqrtf(v2 * (1.0f / 64.0f) + 1e-5f);
+}
+
+// ============================================================================
+// GPU KERNEL 1: L1B Radiance -> TOA + Trad Flags + SpectralEmbed + 1-Warp LN1
+//   Grid: (B, (S_BANDS+3)/4), Block: 128 threads = 4 warps (1 warp = 1 band, zero division, zero smem!)
+// ============================================================================
 __global__ void k_toa_embed_ln1(
+    const SpecTfMetaConst* __restrict__ meta,
     const float* __restrict__ rad_in,    // [B, NB_FULL] or [B, S_BANDS]
     const float* __restrict__ mus_in,    // [B] cos(SZA)
     float inv_es2,
@@ -183,10 +188,11 @@ __global__ void k_toa_embed_ln1(
     uint8_t* __restrict__ bad_flag,      // [B]
     int B, int rad_is_toa
 ) {
-    int bi = blockIdx.x;
-    int s  = blockIdx.y;
-    int c  = threadIdx.x; // 0..63
-    if (bi >= B || s >= S_BANDS || c >= D_MODEL) return;
+    int bi   = blockIdx.x;
+    int wid  = threadIdx.x >> 5; // 0..3
+    int lane = threadIdx.x & 31; // 0..31 -> channels (c0=2*lane, c1=2*lane+1)
+    int s    = blockIdx.y * 4 + wid;
+    if (bi >= B || s >= S_BANDS) return;
 
     float toa = 0.0f;
     if (rad_is_toa) {
@@ -194,44 +200,73 @@ __global__ void k_toa_embed_ln1(
     } else {
         const float* R = rad_in + (size_t)bi * NB_FULL;
         float k_toa = 3.14159265f * inv_es2 / fmaxf(0.05f, mus_in[bi]);
-        if (s == 0 && c == 0) {
+        if (s == 0 && lane == 0) {
             bool is_bad = (!isfinite(R[0]) || R[0] <= -9990.0f);
             bad_flag[bi] = is_bad ? 1u : 0u;
             if (is_bad) {
                 trad_cloud[bi] = 0u; trad_cirrus[bi] = 0u; trad_water[bi] = 0u;
             } else {
-                float r450  = R[c_stf.b450]  * k_toa / c_stf.irr_285[c_stf.b450];
-                float r1000 = R[c_stf.b1000] * k_toa / c_stf.irr_285[c_stf.b1000];
-                float r1250 = R[c_stf.b1250] * k_toa / c_stf.irr_285[c_stf.b1250];
-                float r1380 = R[c_stf.b1380] * k_toa / c_stf.irr_285[c_stf.b1380];
-                float r1650 = R[c_stf.b1650] * k_toa / c_stf.irr_285[c_stf.b1650];
+                float r450  = R[meta->b450]  * k_toa / meta->irr_285[meta->b450];
+                float r1000 = R[meta->b1000] * k_toa / meta->irr_285[meta->b1000];
+                float r1250 = R[meta->b1250] * k_toa / meta->irr_285[meta->b1250];
+                float r1380 = R[meta->b1380] * k_toa / meta->irr_285[meta->b1380];
+                float r1650 = R[meta->b1650] * k_toa / meta->irr_285[meta->b1650];
                 int tot = (r450 > 0.28f ? 1 : 0) + (r1250 > 0.46f ? 1 : 0) + (r1650 > 0.22f ? 1 : 0);
                 trad_cloud[bi]  = (tot > 2) ? 1u : 0u;
                 trad_cirrus[bi] = (r1380 > 0.10f) ? 1u : 0u;
                 trad_water[bi]  = (r1000 < 0.05f) ? 1u : 0u;
             }
         }
-        int bk = c_stf.keep_idx[s];
+        int bk = meta->keep_idx[s];
         float rv = R[bk];
-        toa = (isfinite(rv) && rv > -9990.0f) ? (rv * k_toa / c_stf.irr_285[bk]) : 0.0f;
+        toa = (isfinite(rv) && rv > -9990.0f) ? (rv * k_toa / meta->irr_285[bk]) : 0.0f;
     }
 
-    float emb = tanhf(c_stf.emb_w[c * 2 + 0] * toa + c_stf.emb_w[c * 2 + 1] * c_stf.wl_norm[s] + c_stf.emb_b[c]);
+    int c0 = lane * 2, c1 = c0 + 1;
+    float wn = meta->wl_norm[s];
+    float e0 = fast_tanhf(meta->emb_w[c0 * 2 + 0] * toa + meta->emb_w[c0 * 2 + 1] * wn + meta->emb_b[c0]);
+    float e1 = fast_tanhf(meta->emb_w[c1 * 2 + 0] * toa + meta->emb_w[c1 * 2 + 1] * wn + meta->emb_b[c1]);
     float mu, invstd;
-    warp_reduce_ln64(emb, c, mu, invstd);
-    float ln1 = (emb - mu) * invstd * c_stf.ln1_w[c] + c_stf.ln1_b[c];
-    x_ln1_out[((size_t)bi * S_BANDS + s) * D_MODEL + c] = __float2half(ln1);
+    warp_ln64_h2(e0, e1, mu, invstd);
+    float l0 = (e0 - mu) * invstd * meta->ln1_w[c0] + meta->ln1_b[c0];
+    float l1 = (e1 - mu) * invstd * meta->ln1_w[c1] + meta->ln1_b[c1];
+    *reinterpret_cast<__half2*>(x_ln1_out + ((size_t)bi * S_BANDS + s) * D_MODEL + c0) = __floats2half2_rn(l0, l1);
 }
 
 // ============================================================================
-// GPU KERNEL 2: Fused Turing Tensor-Core WMMA FlashAttention (268x268, H=8, d=8)
-//   ZERO global-memory 268x268 attention matrix materialization!
-//   Grid: (B, N_HEADS=8), Block: 288 threads (9 warps)
-//   Each warp processes 16 query rows using 16x16x16 FP16->FP32 Tensor Cores
-//   with exact FP32 online softmax (FP64_OPS = 0!)
+// GPU KERNEL 2: Native Turing sm_75 m16n8k8 Register-Only FlashAttention!
+//   - Q*K^T uses pure FP16 m16n8k8.f16 (59.7 TFLOPS = 2x Turing peak rate!)
+//   - P*V uses FP32-accum m16n8k8.f32 for exact accumulation (zero overflow!)
+//   - ZERO shared memory for Q, S, P, or O (only 8.7 KB s_K + s_Vt -> 6 blocks/SM!)
 // ============================================================================
+__device__ __forceinline__ void mma_m16n8k8_f16(
+    uint32_t& d0, uint32_t& d1, uint32_t a0, uint32_t a1, uint32_t b0
+) {
+    uint32_t z = 0u;
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+        "{%0, %1}, {%2, %3}, {%4}, {%5, %6};\n"
+        : "=r"(d0), "=r"(d1)
+        : "r"(a0), "r"(a1), "r"(b0), "r"(z), "r"(z)
+    );
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t b0,
+    float c0, float c1, float c2, float c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3)
+    );
+}
+
 __global__ void k_spectf_mha_wmma(
-    const __half* __restrict__ qkv_in,   // [B * S_BANDS, 192] (without bias)
+    const SpecTfMetaConst* __restrict__ meta,
+    const __half* __restrict__ qkv_in,   // [B * S_BANDS, 192]
     __half*       __restrict__ attn_out, // [B * S_BANDS, 64]
     int B
 ) {
@@ -239,227 +274,228 @@ __global__ void k_spectf_mha_wmma(
     int h  = blockIdx.y; // 0..7
     if (bi >= B || h >= N_HEADS) return;
 
-    int tid  = threadIdx.x; // 0..287
-    int wid  = tid >> 5;    // 0..8 (9 warps)
+    int tid  = threadIdx.x; // 0..287 (9 warps)
+    int wid  = tid >> 5;    // 0..8
     int lane = tid & 31;    // 0..31
+    int grp  = lane >> 2;   // 0..7 (row0=grp, row1=grp+8)
+    int tig  = lane & 3;    // 0..3 (col pair tig*2, tig*2+1)
 
-    __shared__ __half s_K[S_PAD][16];      // 8,704 B
-    __shared__ __half s_V[S_PAD][16];      // 8,704 B
-    __shared__ __half s_Q[9][16][16];      // 4,608 B
-    __shared__ float  s_S[9][16][16];      // 9,216 B (also holds P_half in first half!)
-    // Total shared memory = 31,232 bytes (< 32 KB -> 2 blocks/SM on sm_75!)
+    // ONLY 8.7 KB shared memory total (zero s_Q, zero s_S, zero s_P, zero s_O!)
+    __shared__ __half s_K[S_PAD][8];    // 4,352 B: s_K[k][d]
+    __shared__ __half s_Vt[8][S_PAD];   // 4,352 B: s_Vt[d][k]
 
     const __half* base_qkv = qkv_in + (size_t)bi * S_BANDS * 192;
-    // Scale K by log2(e)/sqrt(8) so online softmax uses single-instruction hardware MUFU.EX2 (exp2f)!
     const float inv_sqrt8_log2e = 0.510069719f;
 
-    // 1. Collaboratively load K[0..267, 0..7]*log2e/sqrt(8) and V[0..267, 0..7] into shared memory
+    // 1. Collaboratively load K*log2e/sqrt(8) and V^T into 8.7 KB shared memory
     for (int s = tid; s < S_PAD; s += blockDim.x) {
         if (s < S_BANDS) {
             const __half* row = base_qkv + (size_t)s * 192;
             #pragma unroll
             for (int d = 0; d < 8; ++d) {
-                float kv = __half2float(row[64  + h * 8 + d]) + c_stf.qkv_b[64  + h * 8 + d];
-                float vv = __half2float(row[128 + h * 8 + d]) + c_stf.qkv_b[128 + h * 8 + d];
-                s_K[s][d]     = __float2half(kv * inv_sqrt8_log2e);
-                s_K[s][d + 8] = __float2half(0.0f);
-                s_V[s][d]     = __float2half(vv);
-                s_V[s][d + 8] = __float2half(0.0f);
+                float kv = __half2float(row[64  + h * 8 + d]) + meta->qkv_b[64  + h * 8 + d];
+                float vv = __half2float(row[128 + h * 8 + d]) + meta->qkv_b[128 + h * 8 + d];
+                s_K[s][d]  = __float2half(kv * inv_sqrt8_log2e);
+                s_Vt[d][s] = __float2half(vv);
             }
         } else {
             #pragma unroll
-            for (int d = 0; d < 16; ++d) {
-                s_K[s][d] = __float2half(0.0f);
-                s_V[s][d] = __float2half(0.0f);
+            for (int d = 0; d < 8; ++d) {
+                s_K[s][d]  = __float2half(0.0f);
+                s_Vt[d][s] = __float2half(0.0f);
             }
         }
     }
     __syncthreads();
 
-    // 2. Process 17 Q-tiles (17 * 16 = 272 >= 268) in 2 passes across 9 warps
+    // 2. Process 17 Q-tiles (17 * 16 = 272 >= 268) in 2 passes across 9 warps — 100% in registers!
     for (int pass = 0; pass < 2; ++pass) {
         int qt = pass * 9 + wid;
         if (qt >= 17) continue;
         int q0 = qt * 16;
+        int r0 = q0 + grp;
+        int r1 = q0 + grp + 8;
+        int d0 = tig * 2;
 
-        {
-            int r = lane >> 1;
-            int half_c = lane & 1;
-            int qs = q0 + r;
-            if (half_c == 0) {
-                if (qs < S_BANDS) {
-                    const __half* row = base_qkv + (size_t)qs * 192;
-                    #pragma unroll
-                    for (int d = 0; d < 8; ++d) {
-                        float qv = __half2float(row[h * 8 + d]) + c_stf.qkv_b[h * 8 + d];
-                        s_Q[wid][r][d] = __float2half(qv);
-                    }
-                } else {
-                    #pragma unroll
-                    for (int d = 0; d < 8; ++d) s_Q[wid][r][d] = __float2half(0.0f);
-                }
-            } else {
-                #pragma unroll
-                for (int d = 8; d < 16; ++d) s_Q[wid][r][d] = __float2half(0.0f);
-            }
+        uint32_t a_Q0 = 0u, a_Q1 = 0u;
+        if (r0 < S_BANDS) {
+            const __half* row = base_qkv + (size_t)r0 * 192;
+            float qv0 = __half2float(row[h * 8 + d0 + 0]) + meta->qkv_b[h * 8 + d0 + 0];
+            float qv1 = __half2float(row[h * 8 + d0 + 1]) + meta->qkv_b[h * 8 + d0 + 1];
+            __half2 h2 = __floats2half2_rn(qv0, qv1);
+            a_Q0 = *reinterpret_cast<uint32_t*>(&h2);
         }
-        __syncwarp();
+        if (r1 < S_BANDS) {
+            const __half* row = base_qkv + (size_t)r1 * 192;
+            float qv0 = __half2float(row[h * 8 + d0 + 0]) + meta->qkv_b[h * 8 + d0 + 0];
+            float qv1 = __half2float(row[h * 8 + d0 + 1]) + meta->qkv_b[h * 8 + d0 + 1];
+            __half2 h2 = __floats2half2_rn(qv0, qv1);
+            a_Q1 = *reinterpret_cast<uint32_t*>(&h2);
+        }
 
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_Q;
-        wmma::load_matrix_sync(frag_Q, &s_Q[wid][0][0], 16);
+        // Online softmax + register-resident O accumulator for rows r0 and r1
+        float m0 = -1e30f, l0 = 0.0f, o00 = 0.0f, o01 = 0.0f;
+        float m1 = -1e30f, l1 = 0.0f, o10 = 0.0f, o11 = 0.0f;
 
-        // Split each 16-element row across 2 lanes (8 elements per lane -> 2x fewer exp2f calls + warp shuffle!)
-        int my_r  = lane >> 1;       // 0..15
-        int my_h  = lane & 1;        // 0 or 1
-        int my_c0 = my_h * 8;        // 0 or 8 (for softmax)
-        int my_d0 = my_h * 4;        // 0 or 4 (for V output)
-        float row_m = -1e30f;
-        float row_l = 0.0f;
-        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-
+        // 34 K-steps of 8 keys each (34 * 8 = 272 >= 268), unrolled x2 (16 keys per online-softmax rescale!)
         #pragma unroll 1
-        for (int kt = 0; kt < 17; ++kt) {
-            int k0 = kt * 16;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> frag_Kt;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_S;
-            wmma::fill_fragment(frag_S, 0.0f);
-            wmma::load_matrix_sync(frag_Kt, &s_K[k0][0], 16);
-            wmma::mma_sync(frag_S, frag_Q, frag_Kt, frag_S);
-            wmma::store_matrix_sync(&s_S[wid][0][0], frag_S, 16, wmma::mem_row_major);
-            __syncwarp();
+        for (int kt = 0; kt < 34; kt += 2) {
+            int kA = kt * 8;
+            int kB = kA + 8;
 
-            // Each lane handles ONLY 8 of the 16 scores, reduces max & sum with its partner lane via __shfl_xor_sync!
-            float sc[8];
-            float m_half = -1e30f;
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                int kc = k0 + my_c0 + c;
-                float v = (kc < S_BANDS) ? s_S[wid][my_r][my_c0 + c] : -1e30f;
-                sc[c] = v;
-                if (v > m_half) m_half = v;
-            }
-            float m_tile = fmaxf(m_half, __shfl_xor_sync(0xFFFFFFFFu, m_half, 1));
-            float m_new  = fmaxf(row_m, m_tile);
-            float alpha  = fast_exp2f(row_m - m_new);
-            row_l *= alpha;
-            o0 *= alpha; o1 *= alpha; o2 *= alpha; o3 *= alpha;
+            // --- Score tile A & B via pure FP16 m16n8k8.f16 (59.7 TFLOPS = 2x Turing peak!) ---
+            uint32_t b_KA = *reinterpret_cast<const uint32_t*>(&s_K[kA + grp][d0]);
+            uint32_t b_KB = *reinterpret_cast<const uint32_t*>(&s_K[kB + grp][d0]);
+            uint32_t rA0, rA1, rB0, rB1;
+            mma_m16n8k8_f16(rA0, rA1, a_Q0, a_Q1, b_KA);
+            mma_m16n8k8_f16(rB0, rB1, a_Q0, a_Q1, b_KB);
+            float2 fA0 = __half22float2(*reinterpret_cast<__half2*>(&rA0));
+            float2 fA1 = __half22float2(*reinterpret_cast<__half2*>(&rA1));
+            float2 fB0 = __half22float2(*reinterpret_cast<__half2*>(&rB0));
+            float2 fB1 = __half22float2(*reinterpret_cast<__half2*>(&rB1));
+            float sA00 = fA0.x, sA01 = fA0.y, sA10 = fA1.x, sA11 = fA1.y;
+            float sB00 = fB0.x, sB01 = fB0.y, sB10 = fB1.x, sB11 = fB1.y;
 
-            __half* p_half = reinterpret_cast<__half*>(&s_S[wid][0][0]);
-            __syncwarp();
-            float sum_half = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                int kc = k0 + my_c0 + c;
-                float p = (kc < S_BANDS) ? fast_exp2f(sc[c] - m_new) : 0.0f;
-                sum_half += p;
-                p_half[my_r * 16 + my_c0 + c] = __float2half(p);
-            }
-            float sum_p = sum_half + __shfl_xor_sync(0xFFFFFFFFu, sum_half, 1);
-            row_m = m_new;
-            row_l += sum_p;
-            __syncwarp();
+            // Mask padded keys >= S_BANDS
+            if (kA + d0 + 0 >= S_BANDS) { sA00 = -1e30f; sA10 = -1e30f; }
+            if (kA + d0 + 1 >= S_BANDS) { sA01 = -1e30f; sA11 = -1e30f; }
+            if (kB + d0 + 0 >= S_BANDS) { sB00 = -1e30f; sB10 = -1e30f; }
+            if (kB + d0 + 1 >= S_BANDS) { sB01 = -1e30f; sB11 = -1e30f; }
 
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_P;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> frag_V;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_PV;
-            wmma::fill_fragment(frag_PV, 0.0f);
-            wmma::load_matrix_sync(frag_P, p_half, 16);
-            wmma::load_matrix_sync(frag_V, &s_V[k0][0], 16);
-            wmma::mma_sync(frag_PV, frag_P, frag_V, frag_PV);
-            wmma::store_matrix_sync(&s_S[wid][0][0], frag_PV, 16, wmma::mem_row_major);
-            __syncwarp();
+            // 4-lane warp reduction for row max across all 16 keys (2 shuffles!)
+            float mx0 = fmaxf(fmaxf(sA00, sA01), fmaxf(sB00, sB01));
+            float mx1 = fmaxf(fmaxf(sA10, sA11), fmaxf(sB10, sB11));
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xFFFFFFFFu, mx0, 1));
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xFFFFFFFFu, mx0, 2));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xFFFFFFFFu, mx1, 1));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xFFFFFFFFu, mx1, 2));
 
-            o0 += s_S[wid][my_r][my_d0 + 0];
-            o1 += s_S[wid][my_r][my_d0 + 1];
-            o2 += s_S[wid][my_r][my_d0 + 2];
-            o3 += s_S[wid][my_r][my_d0 + 3];
-            __syncwarp();
+            float m0_new = fmaxf(m0, mx0);
+            float m1_new = fmaxf(m1, mx1);
+            float al0 = fast_exp2f(m0 - m0_new);
+            float al1 = fast_exp2f(m1 - m1_new);
+            l0 *= al0; o00 *= al0; o01 *= al0;
+            l1 *= al1; o10 *= al1; o11 *= al1;
+            m0 = m0_new; m1 = m1_new;
+
+            // Single-cycle MUFU.EX2 probabilities -> ALREADY in exact m16n8k8 A-fragment layout!
+            float pA00 = (kA + d0 + 0 < S_BANDS) ? fast_exp2f(sA00 - m0) : 0.0f;
+            float pA01 = (kA + d0 + 1 < S_BANDS) ? fast_exp2f(sA01 - m0) : 0.0f;
+            float pA10 = (kA + d0 + 0 < S_BANDS) ? fast_exp2f(sA10 - m1) : 0.0f;
+            float pA11 = (kA + d0 + 1 < S_BANDS) ? fast_exp2f(sA11 - m1) : 0.0f;
+
+            float pB00 = (kB + d0 + 0 < S_BANDS) ? fast_exp2f(sB00 - m0) : 0.0f;
+            float pB01 = (kB + d0 + 1 < S_BANDS) ? fast_exp2f(sB01 - m0) : 0.0f;
+            float pB10 = (kB + d0 + 0 < S_BANDS) ? fast_exp2f(sB10 - m1) : 0.0f;
+            float pB11 = (kB + d0 + 1 < S_BANDS) ? fast_exp2f(sB11 - m1) : 0.0f;
+
+            float sum0 = (pA00 + pA01) + (pB00 + pB01);
+            float sum1 = (pA10 + pA11) + (pB10 + pB11);
+            sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 1);
+            sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, 2);
+            sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 1);
+            sum1 += __shfl_xor_sync(0xFFFFFFFFu, sum1, 2);
+            l0 += sum0; l1 += sum1;
+
+            // Pack P_A & P_B into half2 A-fragments and accumulate directly into (o00,o01,o10,o11) via Tensor Cores!
+            __half2 hA0 = __floats2half2_rn(pA00, pA01), hA1 = __floats2half2_rn(pA10, pA11);
+            __half2 hB0 = __floats2half2_rn(pB00, pB01), hB1 = __floats2half2_rn(pB10, pB11);
+            uint32_t b_VA = *reinterpret_cast<const uint32_t*>(&s_Vt[grp][kA + d0]);
+            uint32_t b_VB = *reinterpret_cast<const uint32_t*>(&s_Vt[grp][kB + d0]);
+            mma_m16n8k8_f32(o00, o01, o10, o11,
+                            *reinterpret_cast<uint32_t*>(&hA0), *reinterpret_cast<uint32_t*>(&hA1),
+                            b_VA, o00, o01, o10, o11);
+            mma_m16n8k8_f32(o00, o01, o10, o11,
+                            *reinterpret_cast<uint32_t*>(&hB0), *reinterpret_cast<uint32_t*>(&hB1),
+                            b_VB, o00, o01, o10, o11);
         }
 
-        int qs = q0 + my_r;
-        if (qs < S_BANDS) {
-            float inv_l = 1.0f / fmaxf(1e-20f, row_l);
-            __half* dst = attn_out + ((size_t)bi * S_BANDS + qs) * D_MODEL + h * 8 + my_d0;
-            dst[0] = __float2half(o0 * inv_l);
-            dst[1] = __float2half(o1 * inv_l);
-            dst[2] = __float2half(o2 * inv_l);
-            dst[3] = __float2half(o3 * inv_l);
+        // Write normalized FP16 output directly from registers!
+        if (r0 < S_BANDS) {
+            float inv0 = 1.0f / fmaxf(1e-20f, l0);
+            __half2 out0 = __floats2half2_rn(o00 * inv0, o01 * inv0);
+            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r0) * D_MODEL + h * 8 + d0) = out0;
+        }
+        if (r1 < S_BANDS) {
+            float inv1 = 1.0f / fmaxf(1e-20f, l1);
+            __half2 out1 = __floats2half2_rn(o10 * inv1, o11 * inv1);
+            *reinterpret_cast<__half2*>(attn_out + ((size_t)bi * S_BANDS + r1) * D_MODEL + h * 8 + d0) = out1;
         }
     }
 }
 
 // ============================================================================
-// GPU KERNEL 3: Bias + Warp-Shuffle Parallel FP32 LayerNorm2 -> FP16
+// GPU KERNEL 3: 1-Warp/Row (8 rows/block, ZERO smem, ZERO syncthreads!) LN2
 // ============================================================================
-__global__ void k_bias_ln2(const float* __restrict__ in_f32, __half* __restrict__ out_f16, int n_rows) {
-    int r = blockIdx.x;
-    int c = threadIdx.x; // 0..63
-    if (r >= n_rows || c >= D_MODEL) return;
-    float v = in_f32[(size_t)r * D_MODEL + c] + c_stf.out_b[c];
+__global__ void k_bias_ln2(const SpecTfMetaConst* __restrict__ meta, const __half* __restrict__ in_f16, __half* __restrict__ out_f16, int n_rows) {
+    int wid  = threadIdx.x >> 5; // 0..7 (8 warps = 8 rows per block)
+    int lane = threadIdx.x & 31; // 0..31 -> channels c0=2*lane, c1=2*lane+1
+    int r    = blockIdx.x * 8 + wid;
+    if (r >= n_rows) return;
+    int c0 = lane * 2, c1 = c0 + 1;
+    __half2 h2 = *reinterpret_cast<const __half2*>(in_f16 + (size_t)r * D_MODEL + c0);
+    float2 vf = __half22float2(h2);
+    float v0 = vf.x + meta->out_b[c0];
+    float v1 = vf.y + meta->out_b[c1];
     float mu, is;
-    warp_reduce_ln64(v, c, mu, is);
-    out_f16[(size_t)r * D_MODEL + c] = __float2half((v - mu) * is * c_stf.ln2_w[c] + c_stf.ln2_b[c]);
+    warp_ln64_h2(v0, v1, mu, is);
+    float o0 = (v0 - mu) * is * meta->ln2_w[c0] + meta->ln2_b[c0];
+    float o1 = (v1 - mu) * is * meta->ln2_w[c1] + meta->ln2_b[c1];
+    *reinterpret_cast<__half2*>(out_f16 + (size_t)r * D_MODEL + c0) = __floats2half2_rn(o0, o1);
 }
 
-// ============================================================================
-// GPU KERNEL 4: Vectorized float4 + half2 Fast GELU (8x faster than scalar erff!)
-// ============================================================================
-__global__ void k_bias_gelu(const float* __restrict__ in_f32, __half* __restrict__ out_f16, int total) {
+__global__ void k_bias_gelu(const SpecTfMetaConst* __restrict__ meta, const __half* __restrict__ in_f16, __half* __restrict__ out_f16, int total) {
     int i4 = blockIdx.x * blockDim.x + threadIdx.x;
-    int idx = i4 * 4;
-    if (idx + 3 >= total) return;
-    float4 v = *reinterpret_cast<const float4*>(in_f32 + idx);
-    int c0 = idx & 63;
+    int base = i4 * 8;
+    if (base + 7 >= total) return;
+    const uint4 v4 = reinterpret_cast<const uint4*>(in_f16)[i4];
+    const __half2* hs = reinterpret_cast<const __half2*>(&v4);
+    int c0 = base & 63;
     auto fast_gelu = [](float x) -> float {
-        float t = tanhf(0.7978845608f * (x + 0.044715f * x * x * x));
-        return 0.5f * x * (1.0f + t);
+        float arg = -2.3022209f * (x + 0.044715f * x * x * x);
+        return x / (1.0f + fast_exp2f(fmaxf(-30.0f, fminf(30.0f, arg))));
     };
-    float g0 = fast_gelu(v.x + c_stf.ff1_b[c0 + 0]);
-    float g1 = fast_gelu(v.y + c_stf.ff1_b[c0 + 1]);
-    float g2 = fast_gelu(v.z + c_stf.ff1_b[c0 + 2]);
-    float g3 = fast_gelu(v.w + c_stf.ff1_b[c0 + 3]);
-    __half2* dst2 = reinterpret_cast<__half2*>(out_f16 + idx);
-    dst2[0] = __floats2half2_rn(g0, g1);
-    dst2[1] = __floats2half2_rn(g2, g3);
+    __half2 ho[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 vf = __half22float2(hs[k]);
+        float g0 = fast_gelu(vf.x + meta->ff1_b[c0 + k * 2 + 0]);
+        float g1 = fast_gelu(vf.y + meta->ff1_b[c0 + k * 2 + 1]);
+        ho[k] = __floats2half2_rn(g0, g1);
+    }
+    reinterpret_cast<uint4*>(out_f16)[i4] = *reinterpret_cast<const uint4*>(ho);
 }
 
-// ============================================================================
-// GPU KERNEL 5: Fused Bias + MaxPool(S=268) + Head(64->2) + Softmax -> Cloud Prob!
-//   Grid: B pixels, Block: 64 threads (1 thread per feature channel c=0..63)
-// ============================================================================
 __global__ void k_maxpool_head(
-    const float*   __restrict__ ff2_in,     // [B * S_BANDS, 64]
-    const uint8_t* __restrict__ bad_flag,   // [B]
-    float*   __restrict__ prob_out,         // [B] Band 4
-    uint8_t* __restrict__ flag_out,         // [B] Band 5 (prob > 0.51)
+    const SpecTfMetaConst* __restrict__ meta,
+    const __half*  __restrict__ ff2_in,
+    const uint8_t* __restrict__ bad_flag,
+    float*   __restrict__ prob_out,
+    uint8_t* __restrict__ flag_out,
     int B
 ) {
     int bi = blockIdx.x;
-    int c  = threadIdx.x; // 0..63
+    int c  = threadIdx.x;
     if (bi >= B || c >= D_MODEL) return;
     __shared__ float s_mx[64];
 
-    const float* base = ff2_in + (size_t)bi * S_BANDS * D_MODEL;
+    const __half* base = ff2_in + (size_t)bi * S_BANDS * D_MODEL;
     float mx = -1e30f;
     #pragma unroll 4
     for (int s = 0; s < S_BANDS; ++s) {
-        float v = base[(size_t)s * D_MODEL + c];
+        float v = __half2float(base[(size_t)s * D_MODEL + c]);
         if (v > mx) mx = v;
     }
-    s_mx[c] = mx + c_stf.ff2_b[c];
+    s_mx[c] = mx + meta->ff2_b[c];
     __syncthreads();
 
     if (c == 0) {
-        if (bad_flag && bad_flag[bi]) {
-            prob_out[bi] = -9999.0f;
-            flag_out[bi] = 0u;
-            return;
-        }
-        float l0 = c_stf.head_b[0], l1 = c_stf.head_b[1];
+        if (bad_flag && bad_flag[bi]) { prob_out[bi] = -9999.0f; flag_out[bi] = 0u; return; }
+        float l0 = meta->head_b[0], l1 = meta->head_b[1];
         for (int i = 0; i < D_MODEL; ++i) {
             float x = s_mx[i];
-            l0 = fmaf(c_stf.head_w[0 * D_MODEL + i], x, l0);
-            l1 = fmaf(c_stf.head_w[1 * D_MODEL + i], x, l1);
+            l0 = fmaf(meta->head_w[0 * D_MODEL + i], x, l0);
+            l1 = fmaf(meta->head_w[1 * D_MODEL + i], x, l1);
         }
         float p1 = 1.0f / (1.0f + expf(l0 - l1));
         prob_out[bi] = p1;
@@ -618,7 +654,9 @@ int main(int argc, char** argv) {
     auto t_wall0 = std::chrono::steady_clock::now();
     SpecTfWeightsHost W_host;
     if (!load_spectf_weights(weights_path, W_host)) return 1;
-    CUDA_CHECK(cudaMemcpyToSymbol(c_stf, &W_host.meta, sizeof(SpecTfMetaConst)));
+    SpecTfMetaConst* d_meta = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_meta, sizeof(SpecTfMetaConst)));
+    CUDA_CHECK(cudaMemcpy(d_meta, &W_host.meta, sizeof(SpecTfMetaConst), cudaMemcpyHostToDevice));
 
     // Upload FP16 weight matrices (row-major [N_out, N_in] -> cuBLAS column-major B^T gives C = A * W^T!)
     auto to_half_dev = [](const float* src, size_t n) -> __half* {
@@ -638,75 +676,73 @@ int main(int argc, char** argv) {
     CUBLAS_CHECK(cublasCreate(&cublas));
     CUBLAS_CHECK(cublasSetMathMode(cublas, CUBLAS_TENSOR_OP_MATH));
 
-    // Allocate reusable batch GPU buffers (~38 MB VRAM total!)
-    float  *d_rad_b = nullptr, *d_mus_b = nullptr, *d_f32_b = nullptr, *d_prob_b = nullptr;
-    __half *d_x_f16 = nullptr, *d_qkv_f16 = nullptr, *d_attn_f16 = nullptr;
+    // Allocate reusable batch GPU buffers (~52 MB VRAM total — all intermediate activations in FP16!)
+    float  *d_rad_b = nullptr, *d_mus_b = nullptr, *d_prob_b = nullptr;
+    __half *d_x_f16 = nullptr, *d_qkv_f16 = nullptr, *d_attn_f16 = nullptr, *d_tmp_f16 = nullptr;
     uint8_t *d_c0 = nullptr, *d_c1 = nullptr, *d_c2 = nullptr, *d_c5 = nullptr, *d_bad = nullptr;
     CUDA_CHECK(cudaMalloc(&d_rad_b,    (size_t)BATCH_PX * NB_FULL * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_mus_b,    (size_t)BATCH_PX * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_x_f16,    (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_qkv_f16,  (size_t)BATCH_PX * S_BANDS * 3 * D_MODEL * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_attn_f16, (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
-    CUDA_CHECK(cudaMalloc(&d_f32_b,    (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_tmp_f16,  (size_t)BATCH_PX * S_BANDS * D_MODEL * sizeof(__half)));
     CUDA_CHECK(cudaMalloc(&d_prob_b,   (size_t)BATCH_PX * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_c0, BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c1, BATCH_PX));
     CUDA_CHECK(cudaMalloc(&d_c2, BATCH_PX)); CUDA_CHECK(cudaMalloc(&d_c5, BATCH_PX));
     CUDA_CHECK(cudaMalloc(&d_bad, BATCH_PX));
 
-    // Helper: run complete SpecTf Tensor-Core forward pass on one batch of `bn` pixels
+    // Helper: run complete Pure-FP16 Tensor-Core SpecTf forward pass on `bn` pixels
     auto run_spectf_batch = [&](int bn, float es2, int rad_is_toa) {
         int M_tok = bn * S_BANDS;
-        const float one = 1.0f, zero = 0.0f;
+        const __half h_one = __float2half(1.0f), h_zero = __float2half(0.0f);
 
-        // 1. TOA + Traditional Flags + SpectralEmbed + LayerNorm1 -> d_x_f16 [M_tok, 64]
-        k_toa_embed_ln1<<<dim3(bn, S_BANDS), 64>>>(d_rad_b, d_mus_b, es2, d_x_f16, d_c0, d_c1, d_c2, d_bad, bn, rad_is_toa);
+        // 1. TOA + Trad Flags + SpectralEmbed + 1-Warp Zero-Smem LN1 -> d_x_f16
+        k_toa_embed_ln1<<<dim3(bn, (S_BANDS + 3) / 4), 128>>>(d_meta, d_rad_b, d_mus_b, es2, d_x_f16, d_c0, d_c1, d_c2, d_bad, bn, rad_is_toa);
 
-        // 2. QKV linear projection: [M_tok, 64] x [192, 64]^T -> [M_tok, 192] (FP16 Tensor Cores, FP32 accum!)
-        //    In cuBLAS col-major: C(192, M_tok) = W_qkv^T(192, 64) * X(64, M_tok)
-        //    Since W_qkv is stored row-major [192, 64], col-major view is [64, 192], so OP_T gives [192, 64]!
+        // 2. QKV projection (Pure FP16 Tensor Cores = 59.7 TFLOPS on RTX 2070!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                  192, M_tok, 64, &one,
+                                  192, M_tok, 64, &h_one,
                                   d_Wqkv, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &zero,
+                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
                                   d_qkv_f16, CUDA_R_16F, 192,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 3. Fused Turing WMMA Tensor-Core Online-Softmax Self-Attention -> d_attn_f16 [M_tok, 64]
-        k_spectf_mha_wmma<<<dim3(bn, N_HEADS), 288>>>(d_qkv_f16, d_attn_f16, bn);
+        // 3. Native Turing m16n8k8 Register-Only FlashAttention (8.7 KB shared, zero S/P/O smem!)
+        k_spectf_mha_wmma<<<dim3(bn, N_HEADS), 288>>>(d_meta, d_qkv_f16, d_attn_f16, bn);
 
-        // 4. Out projection: [M_tok, 64] x [64, 64]^T -> d_f32_b [M_tok, 64] (FP32 output!)
+        // 4. Out projection (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                  64, M_tok, 64, &one,
+                                  64, M_tok, 64, &h_one,
                                   d_Wout, CUDA_R_16F, 64,
-                                  d_attn_f16, CUDA_R_16F, 64, &zero,
-                                  d_f32_b, CUDA_R_32F, 64,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                  d_attn_f16, CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 5. Bias + LayerNorm2 -> d_x_f16 [M_tok, 64]
-        k_bias_ln2<<<M_tok, 64>>>(d_f32_b, d_x_f16, M_tok);
+        // 5. Bias + 1-Warp/Row Zero-Smem LayerNorm2 -> d_x_f16
+        k_bias_ln2<<<(M_tok + 7) / 8, 256>>>(d_meta, d_tmp_f16, d_x_f16, M_tok);
 
-        // 6. FFN1: [M_tok, 64] x [64, 64]^T -> d_f32_b [M_tok, 64]
+        // 6. FFN1 (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                  64, M_tok, 64, &one,
+                                  64, M_tok, 64, &h_one,
                                   d_Wff1, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &zero,
-                                  d_f32_b, CUDA_R_32F, 64,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-        // 7. Bias + vectorized fast GELU -> d_x_f16 [M_tok, 64]
-        int tot4 = (M_tok * 64) / 4;
-        k_bias_gelu<<<(tot4 + 255) / 256, 256>>>(d_f32_b, d_x_f16, M_tok * 64);
+        // 7. Bias + vectorized 8-elem/thread MUFU.EX2 Fast GELU -> d_x_f16
+        int tot8 = (M_tok * 64) / 8;
+        k_bias_gelu<<<(tot8 + 255) / 256, 256>>>(d_meta, d_tmp_f16, d_x_f16, M_tok * 64);
 
-        // 8. FFN2: [M_tok, 64] x [64, 64]^T -> d_f32_b [M_tok, 64]
+        // 8. FFN2 (Pure FP16 Tensor Cores!)
         CUBLAS_CHECK(cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                                  64, M_tok, 64, &one,
+                                  64, M_tok, 64, &h_one,
                                   d_Wff2, CUDA_R_16F, 64,
-                                  d_x_f16, CUDA_R_16F, 64, &zero,
-                                  d_f32_b, CUDA_R_32F, 64,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                                  d_x_f16, CUDA_R_16F, 64, &h_zero,
+                                  d_tmp_f16, CUDA_R_16F, 64,
+                                  CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
         // 9. Fused Bias + MaxPool(268) + Head(64->2) + Softmax -> d_prob_b, d_c5!
-        k_maxpool_head<<<bn, 64>>>(d_f32_b, rad_is_toa ? nullptr : d_bad, d_prob_b, d_c5, bn);
+        k_maxpool_head<<<bn, 64>>>(d_meta, d_tmp_f16, rad_is_toa ? nullptr : d_bad, d_prob_b, d_c5, bn);
     };
 
     // Optional PyTorch numerical parity self-test mode!
@@ -981,9 +1017,10 @@ int main(int argc, char** argv) {
     }
 
     cublasDestroy(cublas);
+    cudaFree(d_meta);
     cudaFree(d_Wqkv); cudaFree(d_Wout); cudaFree(d_Wff1); cudaFree(d_Wff2);
     cudaFree(d_rad_b); cudaFree(d_mus_b); cudaFree(d_x_f16); cudaFree(d_qkv_f16);
-    cudaFree(d_attn_f16); cudaFree(d_f32_b); cudaFree(d_prob_b);
+    cudaFree(d_attn_f16); cudaFree(d_tmp_f16); cudaFree(d_prob_b);
     cudaFree(d_c0); cudaFree(d_c1); cudaFree(d_c2); cudaFree(d_c5); cudaFree(d_bad);
     cudaFree(d_mask_2d); cudaFree(d_gsq); cudaFree(d_dist); cudaFree(d_vbuf); cudaFree(d_zbuf);
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);

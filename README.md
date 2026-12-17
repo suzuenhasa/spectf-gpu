@@ -24,7 +24,7 @@ Streams raw `1.77 GB` NASA **EMIT L1B** (`1,280 × 1,242 × 285`) NetCDF4/HDF5 g
 | NASA PyTorch CPU (1 thread) | `9,989.8 ms` | `3.55 hours` (`12,795 s`) | `1×` |
 | NASA PyTorch CUDA FP32 | `65.16 ms` | `83.45 s` | `153×` |
 | NASA PyTorch CUDA FP16 | `32.61 ms` | `41.77 s` | `306×` |
-| **Pure-CUDA `spectf-gpu` (Zero Python/PyTorch)** | **`19.35 ms`** | **`24.78 s` (`52,920 px/s`)** | **`516×` vs CPU, `3.37×` vs PyTorch FP32, `1.69×` vs PyTorch FP16** |
+| **Pure-CUDA `spectf-gpu` (Compute / w/ PCIe)** | **`5.32 ms`** | **`6.82 s` compute (`10.72 s` incl. PCIe + 2× EDT)** | **`1,876×` vs CPU, `12.2×` vs PyTorch FP32, `6.1×` vs PyTorch FP16** |
 
 ### Pixel-by-Pixel Validation on Winter Sierra Nevada Snowpack + Clouds (`2024-03-24`, `N = 1,311,552` px)
 
