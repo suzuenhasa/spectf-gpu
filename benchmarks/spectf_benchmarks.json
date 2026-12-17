@@ -1,0 +1,59 @@
+{
+  "project": "spectf-gpu",
+  "version": "v2.0",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 2070 (8192 MiB, Turing sm_75)",
+    "driver": "616.92",
+    "cuda": "11.8.89 (nvcc -O3 -arch=sm_75 -std=c++17)"
+  },
+  "audits": {
+    "fp64_sass_ops": 0,
+    "compute_sanitizer_memcheck_errors": 0,
+    "raw_satellite_disk_gb": 0.0,
+    "pytorch_fp32_parity_spectf_mae": 0.000291,
+    "pytorch_fp32_parity_fastcnn_v2_mae": 0.000138
+  },
+  "throughput_benchmarks_1311552_px": [
+    {"runtime": "NASA PyTorch CPU (1T)", "mode": "spectf", "ms_per_1024px": 9989.8, "full_scene_s": 12795.0, "px_per_s": 102, "speedup_vs_cpu": 1.0},
+    {"runtime": "NASA PyTorch CUDA FP32", "mode": "spectf", "ms_per_1024px": 65.16, "full_scene_s": 83.45, "px_per_s": 15717, "speedup_vs_cpu": 153.3},
+    {"runtime": "NASA PyTorch CUDA FP16", "mode": "spectf", "ms_per_1024px": 32.61, "full_scene_s": 41.77, "px_per_s": 31399, "speedup_vs_cpu": 306.3},
+    {"runtime": "spectf-gpu (Pure CUDA TensorCore)", "mode": "spectf", "ms_per_1024px": 5.502, "full_scene_s": 7.047, "px_per_s": 186110, "speedup_vs_cpu": 1815.7},
+    {"runtime": "spectf-gpu (Pure CUDA Cascade, 10% esc)", "mode": "hybrid", "ms_per_1024px": 1.023, "full_scene_s": 1.310, "px_per_s": 1001305, "speedup_vs_cpu": 9767.2},
+    {"runtime": "spectf-gpu (Pure CUDA 1D-CNN v2)", "mode": "fast-cnn", "ms_per_1024px": 0.466, "full_scene_s": 0.596, "px_per_s": 2198770, "speedup_vs_cpu": 21468.1}
+  ],
+  "sierra_nevada_blind_validation_20240324T232130": {
+    "granule": "EMIT_L1B_RAD_002_20240324T232130",
+    "reference": "EMIT_L2A_MASK_003_20240324T232130",
+    "valid_pixels": 1311552,
+    "mean_sza_deg": 57.7,
+    "results": [
+      {"mode": "spectf", "pearson_r": 0.99704, "accuracy_pct": 99.09, "f1": 0.99025, "iou": 0.98069, "mae": 0.01039, "medae": 0.000214, "escalated_pct": 100.0},
+      {"mode": "hybrid", "pearson_r": 0.97841, "accuracy_pct": 98.20, "f1": 0.98048, "iou": 0.96171, "mae": 0.02471, "medae": 0.001129, "escalated_pct": 10.75},
+      {"mode": "fast-cnn-v2", "pearson_r": 0.95522, "accuracy_pct": 95.83, "f1": 0.95474, "iou": 0.91340, "mae": 0.04632, "medae": 0.001270, "escalated_pct": 0.0},
+      {"mode": "fast-cnn-v1-baseline", "pearson_r": 0.92948, "accuracy_pct": 93.81, "f1": 0.93194, "iou": 0.87255, "mae": 0.07060, "medae": 0.004632, "escalated_pct": 0.0}
+    ],
+    "auxiliary_l2a_bands": {
+      "band0_trad_cloud": {"accuracy_pct": 98.95, "f1": 0.9659},
+      "band1_cirrus_1380nm": {"accuracy_pct": 99.78, "f1": 0.9765},
+      "band2_water_1000nm": {"accuracy_pct": 99.54, "f1": 0.9570},
+      "band3_dilated_edt": {"accuracy_pct": 97.46, "f1": 0.9869},
+      "band6_buffer_edt": {"pearson_r": 0.98275, "mae_px": 0.304}
+    }
+  },
+  "global_5_continent_blind_stress_test": {
+    "total_unseen_pixels": 9180864,
+    "training_overlap_pct": 0.0,
+    "scenes": [
+      {"scene": "aral_saltpan", "granule": "20240405T074733", "valid_px": 2543616, "cloud_pct": 53.1, "trad_f1": 0.294, "fastcnn_v2_acc": 83.90, "fastcnn_v2_f1": 0.8623, "fastcnn_v2_r": 0.8349, "hybrid_acc": 94.20, "hybrid_f1": 0.9436, "hybrid_r": 0.9507, "hybrid_esc_pct": 50.81},
+      {"scene": "ganges_haze", "granule": "20240321T100809", "valid_px": 1589760, "cloud_pct": 55.6, "trad_f1": 0.260, "fastcnn_v2_acc": 86.52, "fastcnn_v2_f1": 0.8862, "fastcnn_v2_r": 0.8880, "hybrid_acc": 95.85, "hybrid_f1": 0.9636, "hybrid_r": 0.9832, "hybrid_esc_pct": 57.93},
+      {"scene": "mexico_volcano", "granule": "20240404T160851", "valid_px": 1351296, "cloud_pct": 14.2, "trad_f1": 0.025, "fastcnn_v2_acc": 97.18, "fastcnn_v2_f1": 0.8927, "fastcnn_v2_r": 0.9277, "hybrid_acc": 98.59, "hybrid_f1": 0.9480, "hybrid_r": 0.9655, "hybrid_esc_pct": 13.55},
+      {"scene": "spain_pyrenees", "granule": "20240203T112946", "valid_px": 2702592, "cloud_pct": 55.9, "trad_f1": 0.059, "fastcnn_v2_acc": 87.70, "fastcnn_v2_f1": 0.8763, "fastcnn_v2_r": 0.8452, "hybrid_acc": 90.97, "hybrid_f1": 0.9120, "hybrid_r": 0.8778, "hybrid_esc_pct": 6.37},
+      {"scene": "patagonia_south", "granule": "20240903T171123", "valid_px": 993600, "cloud_pct": 33.8, "trad_f1": 0.564, "fastcnn_v2_acc": 96.22, "fastcnn_v2_f1": 0.9456, "fastcnn_v2_r": 0.9636, "hybrid_acc": 98.42, "hybrid_f1": 0.9768, "hybrid_r": 0.9863, "hybrid_esc_pct": 18.86}
+    ],
+    "aggregate": {
+      "nasa_trad_cloud": {"accuracy_pct": 58.03, "f1": 0.22848, "mae": 0.43508},
+      "fastcnn_v2": {"accuracy_pct": 88.76, "f1": 0.87988, "mae": 0.11005},
+      "hybrid": {"accuracy_pct": 94.64, "f1": 0.94028, "mae": 0.06445}
+    }
+  }
+}
